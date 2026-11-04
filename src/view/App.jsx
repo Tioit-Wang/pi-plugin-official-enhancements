@@ -522,7 +522,7 @@ function App() {
               className:
                 "rounded-lg border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] text-danger",
             },
-            `The host refused the last suggestion (${state.suggestionFailure}). If it names a permission, reload the plugin folder so this version's grant can be confirmed.`,
+            `The host refused the last suggestion or the conversation read behind it (${state.suggestionFailure}). If it names a permission, reload the plugin folder so this version's grant can be confirmed.`,
           )
         : null,
       h(PromptEditor, {

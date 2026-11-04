@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.10.0 — 2026-11-04
+
+- Fix the next-message suggestion never appearing. Two independent defects kept
+  it off: the manifest declared `session.read`, while `session.listMessages` is
+  gated by `session.read.own` and answers only for sessions the plugin imported
+  itself, and the read then looked for a `messages` field in a result that
+  carries `items`, so even a successful read produced an empty excerpt and a
+  wasted completion.
+- Declare `session.read.all` (ADR 0339, host PR #2092) instead of the unused
+  `session.read`. `.all` is a separate grant that reaches the conversations the
+  user started in the app; plain `session.read` only ever covered
+  `session.getLlmContext`, which this plugin does not call.
+- Report a refused read instead of swallowing it. The empty `catch` turned
+  `PERMISSION_DENIED` into `not-visible`, so the settings window had nothing to
+  say and the capability looked unimplemented. A refusal now keeps the
+  suggestion off, spends no completion, and shows the host's error code.
+- Raise `engines.piDesktop` to `>=0.22.0-beta.4`, the first release that carries
+  `session.read.all`.
+
 ## 0.9.1 — 2026-10-30
 
 - Key a project by its normalized folder path, the same key the sidebar uses to

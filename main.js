@@ -429,24 +429,34 @@ function normalizeSuggestion(value) {
 }
 
 /**
- * The conversation a suggestion is written from, or `null` when the user is not
- * looking at that session.
+ * The conversation a suggestion is written from.
  *
  * `session.getLlmContext` is only callable while one of the plugin's tools runs
  * (`plugin-runtime.ts`, "session context is only available during tool
  * execution"), so a turn-end handler cannot use it. `session.getActive` plus
  * `session.listMessages` is the pair that works from a background handler, and
  * it reads no more than the tail the suggestion needs.
+ *
+ * `listMessages` is granted by `session.read.all`: the user's own conversations
+ * are not imported by any plugin, so the narrower `session.read.own` scope
+ * refuses them and the capability would silently produce nothing.
+ *
+ * The answer is a discriminated result rather than `null`, because "the user is
+ * not looking at that session" and "the host refused the read" are different
+ * facts: the first is normal and silent, the second is a defect the window has
+ * to report instead of leaving a feature that looks unimplemented.
  */
 async function readSuggestionContext(sessionId) {
   let active = null;
   try {
     active = await pi.session.getActive();
-  } catch {
-    return null;
+  } catch (error) {
+    return { ok: false, reason: "read-failed", detail: readFailure(error) };
   }
-  if (!active || active.sessionId !== sessionId) return null;
-  let messages = [];
+  if (!active || active.sessionId !== sessionId) {
+    return { ok: false, reason: "not-visible" };
+  }
+  let items = [];
   try {
     const result = await pi.session.listMessages({
       sessionId,
@@ -454,11 +464,23 @@ async function readSuggestionContext(sessionId) {
       order: "desc",
       contentLimit: SUGGESTION_EXCERPT_MESSAGE_CHARS,
     });
-    messages = Array.isArray(result?.messages) ? result.messages : [];
-  } catch {
-    return null;
+    // The host answers `{ items, nextCursor? }`; reading `messages` here yields
+    // an empty excerpt that costs a completion and produces nothing.
+    items = Array.isArray(result?.items) ? result.items : [];
+  } catch (error) {
+    return { ok: false, reason: "read-failed", detail: readFailure(error) };
   }
-  return { sessionId, messages: messages.slice().reverse() };
+  if (!items.length) return { ok: false, reason: "empty-context" };
+  // `order: "desc"` answers newest first; the excerpt is rendered oldest first.
+  return { ok: true, sessionId, messages: items.slice().reverse() };
+}
+
+/** The host's error code, or its message, for one refused session read. */
+function readFailure(error) {
+  const code = asString(error?.code, "").trim();
+  if (code) return code;
+  const message = asString(error?.message, "").trim();
+  return message || "read failed";
 }
 
 /**
@@ -487,7 +509,13 @@ async function generateTurnSuggestion(payload) {
   // address anything the user is not looking at, and a turn that ended
   // somewhere else is not a turn they are about to type an answer to.
   const context = await readSuggestionContext(sessionId);
-  if (!context) return { shown: false, reason: "not-visible" };
+  if (!context.ok) {
+    // A refused read is a defect, not a quiet miss: record it so the window can
+    // say why the capability produces nothing, instead of a switch that looks
+    // broken and reports nothing.
+    if (context.reason === "read-failed") lastSuggestionFailure = context.detail;
+    return { shown: false, reason: context.reason };
+  }
 
   if (!takeCompletionSlot("suggestion", SUGGESTIONS_PER_MINUTE)) {
     return { shown: false, reason: "rate-limited" };

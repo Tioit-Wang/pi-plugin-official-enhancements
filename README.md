@@ -65,11 +65,21 @@ Which model writes it, in order:
 3. **The app default model** — only when the conversation has no model of its own.
 
 The data sent is the tail of the conversation (six messages, 400 characters
-each, read with `session.listMessages`) and the reply is normalised to one line:
-labels, quotes and line breaks are stripped, and it is capped at 120 characters
-because a placeholder shows a single ellipsised line. `session.getLlmContext` is
-deliberately unused: the host only serves it from inside one of the plugin's own
-tool calls, which a turn-end handler is not.
+each, read with `session.listMessages` under `session.read.all`) and the reply
+is normalised to one line: labels, quotes and line breaks are stripped, and it
+is capped at 120 characters because a placeholder shows a single ellipsised
+line. `session.getLlmContext` is deliberately unused: the host only serves it
+from inside one of the plugin's own tool calls, which a turn-end handler is not.
+
+The read has to be granted: under `session.read.own` — the pre-ADR 0339 default —
+`listMessages` answers only for sessions the plugin imported itself, so the
+user's own conversations are refused. That refusal used to be swallowed by an
+empty `catch` and reported as `not-visible`, which is why the capability looked
+unimplemented. It is now reported: a refused read keeps the suggestion off,
+spends no completion, and puts the host's error code in the settings window.
+`listMessages` answers `{ items, nextCursor? }`, and the excerpt is rendered from
+`items` — reading a `messages` field yields an empty excerpt that costs a
+completion and produces nothing.
 
 A suggestion is skipped without spending a completion when the switch is off,
 the turn did not complete, the turn belongs to a session the user is not looking
@@ -125,17 +135,19 @@ contract (ADR 0323) rather than a general transcript read:
 ## Changed-files card (moved to the host)
 
 This capability used to live here as an `entryExtra` block. It moved to the
-host's own transcript, for a reason worth recording: a plugin cannot read the
-conversation the user is having. `pi.session.listMessages` is gated by
-`session.read.own` and only answers for sessions the plugin imported itself,
+host's own transcript, and the plugin now has no renderer module and no slot
+registration.
+
+The move happened while `pi.session.listMessages` was gated by
+`session.read.own`, which answers only for sessions the plugin imported itself,
 while `pi.session.getLlmContext` is served only from inside one of the plugin's
 own tool calls. A card that needs "the tool calls of the turn that just ended"
-therefore had no legal data source, and the version that shipped here could
-never render.
+therefore had no legal data source.
 
-The host renders it natively instead, beside the parts it already owns, so the
-plugin now has no renderer module, no slot registration, and no `session.read`
-use for a transcript read.
+ADR 0339 / host PR #2092 removed that obstacle for reads by adding
+`session.read.all`, which this plugin now declares (see **Permissions**). The
+card still stays in the host: it is transcript chrome, and the host already owns
+the transcript it belongs to.
 ## User and project memory
 
 Open **Enhancements: Open Settings**, then the **Memory** section (localized to
@@ -267,16 +279,29 @@ what is valid and the page renders the value that came back:
 | `ui.panel` | The settings window |
 | `composer.transform` | The **Enhance prompt** action |
 | `composer.suggest` | The one-line suggestion offered in the composer placeholder (medium risk) |
-| `session.read` | The conversation's model, and the tail a suggestion is written from |
+| `session.read.all` | Read any live session (ADR 0339): the conversation's model, and the tail a suggestion is written from |
 | `agent.complete` | The suggestion, enhancement, titles, and the model test |
 | `session.autoTitle` | The bounded first-turn excerpt a title is written from, and the compare-and-set title write |
 | `agent.tool.register` | The host-bound memory tool; its backend enforces all memory switches and scopes |
 
-`agent.complete`, `session.read`, `session.autoTitle` and `agent.tool.register`
-are high risk and each requires an explicit grant; `composer.suggest` is medium
-risk and is confirmed at install, because a suggestion can put text into a draft
-the user may send. Bounded enhancement inputs and explicitly recalled memory
-entries are sent to the selected model. Memory storage itself stays local.
+`session.read.all`, `agent.complete`, `session.autoTitle` and
+`agent.tool.register` are high risk and each requires an explicit grant;
+`composer.suggest` is medium risk and is confirmed at install, because a
+suggestion can put text into a draft the user may send. Bounded enhancement
+inputs and explicitly recalled memory entries are sent to the selected model.
+Memory storage itself stays local.
+
+`session.read.all` is a separate grant from `session.read.own` and never widens
+it: an existing install keeps exactly the reach it was reviewed for. The plugin
+declares `.all` because the conversations it reads are the ones the user started
+in the app, which no plugin imports — under `.own` the read is refused and the
+suggestion silently produces nothing. `session.listMessages` is the only session
+API used; the plugin does not call `session.getLlmContext`, so it does not
+declare plain `session.read`, and it writes nothing back to a session.
+
+`engines.piDesktop` is `>=0.22.0-beta.4`, the first release carrying
+`session.read.all`; an older host rejects the manifest instead of installing a
+plugin whose read would be denied.
 
 ## Development
 

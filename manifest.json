@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "pi.official-enhancements",
   "name": "Official Enhancements",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "description": "Composer suggestions, prompt enhancement, session titles, and optional local memory at user and project levels, with manual management, independently controlled AI recall and writes, and supersession history instead of destructive edits.",
   "author": "PI-Desktop",
   "main": "main.js",
@@ -57,13 +57,13 @@
     "composer.transform",
     "models.list",
     "agent.complete",
-    "session.read",
+    "session.read.all",
     "session.autoTitle",
     "composer.suggest",
     "agent.tool.register"
   ],
   "engines": {
-    "piDesktop": ">=0.21.0"
+    "piDesktop": ">=0.22.0-beta.4"
   },
   "activationEvents": ["onStartup", "onCommand:enhancements.openSettings"]
 }

@@ -39,6 +39,12 @@ let titleWriteAccepted = true;
 let sessionModelKey = "acme/session";
 /** The session `session.getLlmContext` reports as the one being viewed. */
 let llmSessionId = "s1";
+/**
+ * The error `listMessages` throws, or `null`. Lets a test reproduce a host that
+ * refuses the read — the state a mis-scoped plugin ships in, where the
+ * capability silently produces nothing.
+ */
+let listMessagesError = null;
 
 
 const messages = [
@@ -132,11 +138,17 @@ globalThis.pi = {
   },
   session: {
     /**
-     * The transcript the card and the suggestion read, newest first 鈥?the order
-     * the host returns for `order: "desc"`.
+     * The transcript the suggestion reads, newest first — the order the host
+     * returns for `order: "desc"`. The host answers `{ items, nextCursor? }`
+     * (`PluginSessionMessageListResult`); a fake that answers `messages` hides
+     * the plugin reading the wrong field, which is how an empty excerpt shipped.
      */
-    listMessages: async (input) =>
-      input?.order === "desc" ? { messages } : { messages: messages.slice().reverse() },
+    listMessages: async (input) => {
+      if (listMessagesError) throw listMessagesError;
+      return input?.order === "desc"
+        ? { items: messages }
+        : { items: messages.slice().reverse() };
+    },
     // The session the user is looking at. The plugin reads the tail through
     // `listMessages`: `getLlmContext` is refused outside a tool call.
     getActive: async () =>
@@ -263,6 +275,24 @@ llmSessionId = "s1";
 // Only a completed turn counts.
 await fireTurnEnded({ sessionId: "s1", turnId: "t3", reason: "aborted" });
 assert.equal(suggestions.length, 1, "an aborted turn gets no suggestion");
+
+// --- suggestion: a refused read is reported, not silently dropped --------
+
+// `session.listMessages` is granted by `session.read.all`. A host that refuses
+// the read used to look exactly like a suggestion that never arrived: the old
+// code caught the error, returned null, and reported `not-visible`, so the
+// window had nothing to say and the switch looked unimplemented.
+listMessagesError = Object.assign(new Error("denied"), { code: "PERMISSION_DENIED" });
+const beforeRefusedRead = completions.length;
+await fireTurnEnded({ sessionId: "s1", turnId: "t-read-refused", reason: "completed" });
+assert.equal(suggestions.length, 1, "a refused read offers no suggestion");
+assert.equal(completions.length, beforeRefusedRead, "and it does not spend a completion");
+assert.equal(
+  (await plugin.onPanelInvoke("enhancements.panelState", {})).suggestionFailure,
+  "PERMISSION_DENIED",
+  "the window is told why the capability produced nothing",
+);
+listMessagesError = null;
 
 // --- suggestion: the switch, and a host without the channel -------------
 
