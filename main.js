@@ -9,6 +9,7 @@
 "use strict";
 
 const { createMemoryService } = require("./memory/service.js");
+const { pathTitle, parseCandidates } = require("./turn-output.js");
 const memoryDescriptor = require("./manifest.json").contributes.agentTools.find((tool) => tool.name === "memory");
 let memoryService = null;
 let memoryToolAvailable = false;
@@ -127,6 +128,27 @@ function normalizeThinkingLevel(value) {
 
 /** Cached settings; `pi` only exists inside a running plugin process. */
 let cachedSettings = null;
+let settingsRead = null;
+let hostCapabilities = {};
+let running = false;
+const revisions = { predictionsEnabled: 0, titlesEnabled: 0 };
+let settingsWrites = Promise.resolve();
+let suggestionEffects = Promise.resolve();
+
+function current(key, revision) {
+  return running && revisions[key] === revision && cachedSettings?.[key] === true;
+}
+
+function suggestionEffect(operation) {
+  const next = suggestionEffects.then(operation);
+  suggestionEffects = next.catch(() => {});
+  return next;
+}
+
+const clearSuggestions = () => suggestionEffect(async () => {
+  try { await pi.composer?.clearSuggestion?.(); }
+  catch (error) { lastSuggestionFailure = readFailure(error); }
+});
 
 
 /* ------------------------------------------------------------------ *
@@ -190,23 +212,31 @@ function normalizeSettings(raw) {
 
 async function readSettings() {
   if (cachedSettings) return cachedSettings;
-  let stored = {};
-  try {
-    stored = (await pi.plugin.getSettings()) ?? {};
-  } catch {
-    stored = {};
-  }
-  cachedSettings = normalizeSettings(stored);
-  return cachedSettings;
+  settingsRead ??= Promise.resolve().then(() => pi.plugin.getSettings())
+    .then((stored) => (cachedSettings = normalizeSettings(stored)))
+    .finally(() => { settingsRead = null; });
+  return settingsRead;
 }
 
-/** Merge a partial update, persist it whole, and answer what is now stored. */
-async function writeSettings(partial) {
-  const current = await readSettings();
-  const next = normalizeSettings({ ...current, ...(partial ?? {}) });
-  await pi.plugin.setSettings(next);
-  cachedSettings = next;
-  return next;
+/** Serialize settings changes so an off switch cannot be overwritten by an unrelated save. */
+function writeSettings(partial) {
+  const operation = settingsWrites.then(async () => {
+    const previous = await readSettings();
+    const next = normalizeSettings({ ...previous, ...partial });
+    const patch = Object.fromEntries(Object.keys(partial ?? {})
+      .filter((key) => Object.hasOwn(next, key)).map((key) => [key, next[key]]));
+    if (!Object.keys(patch).length) return previous;
+    await pi.plugin.setSettings(patch);
+    cachedSettings = next;
+    for (const key of Object.keys(revisions)) {
+      if (previous[key] !== next[key]) revisions[key]++;
+    }
+    if (!next.titlesEnabled) pendingTitleTurns.clear();
+    if (previous.predictionsEnabled && !next.predictionsEnabled) await clearSuggestions();
+    return next;
+  });
+  settingsWrites = operation.catch(() => {});
+  return operation;
 }
 
 /* ------------------------------------------------------------------ *
@@ -283,12 +313,12 @@ function stripWrapping(text) {
  * removed from its provider, disabled, or rejected by the provider — the
  * session model is used again, and the caller is told which one answered.
  */
-async function resolveCompletionModel(models, configuredKey) {
+async function resolveCompletionModel(models, configuredKey, scopedModelKey) {
   const available = models.filter(
     (model) => typeof model?.key === "string" && model.key.includes("/"),
   );
   const has = (key) => Boolean(key) && available.some((model) => model.key === key);
-  const sessionModelKey = await readSessionModelKey();
+  const sessionModelKey = scopedModelKey ?? await readSessionModelKey();
   const requested = asString(configuredKey, "");
   if (requested && has(requested)) {
     return { modelKey: requested, source: "specified", fellBack: false, sessionModelKey };
@@ -491,19 +521,29 @@ function readFailure(error) {
  * only the visible one), or the host has no suggestion channel yet.
  */
 async function generateTurnSuggestion(payload) {
+  const revision = revisions.predictionsEnabled;
   const settings = await readSettings();
-  if (!settings.predictionsEnabled) return { shown: false, reason: "disabled" };
+  if (!current("predictionsEnabled", revision)) return { shown: false, reason: "disabled" };
   if (payload?.reason !== "completed") return { shown: false, reason: "not-completed" };
   const sessionId = asString(payload?.sessionId, "").trim();
   const turnId = asString(payload?.turnId, "").trim();
   if (!sessionId || !turnId) return { shown: false, reason: "invalid-event" };
-  if (!composerSuggestChannel()) return { shown: false, reason: "host-unsupported" };
+  const channel = composerSuggestChannel();
+  if (!channel) return { shown: false, reason: "host-unsupported" };
+  const multiple = hostCapabilities.composerSuggestionCandidates === true
+    && typeof channel.getSuggestionTarget === "function" && typeof channel.suggestCandidates === "function";
 
   const turnKey = `${sessionId}:${turnId}`;
   if (suggestedTurns.has(turnKey)) return { shown: false, reason: "duplicate" };
   // Claimed before the first await: two events for one turn must not both spend.
   suggestedTurns.add(turnKey);
   if (suggestedTurns.size > 500) suggestedTurns.delete(suggestedTurns.values().next().value);
+  let target;
+  if (multiple) {
+    try { target = await channel.getSuggestionTarget({ sessionId, turnId }); }
+    catch (error) { lastSuggestionFailure = readFailure(error); throw error; }
+    if (!target) return { shown: false, reason: "no-target" };
+  }
 
   // The visible session, not the one the event names: the host refuses to
   // address anything the user is not looking at, and a turn that ended
@@ -517,48 +557,39 @@ async function generateTurnSuggestion(payload) {
     return { shown: false, reason: context.reason };
   }
 
-  if (!takeCompletionSlot("suggestion", SUGGESTIONS_PER_MINUTE)) {
-    return { shown: false, reason: "rate-limited" };
-  }
+  if (!current("predictionsEnabled", revision)) return { shown: false, reason: "disabled" };
   const models = await listModels();
   const resolved = await resolveCompletionModel(models, settings.predictionModelKey);
   if (!resolved.modelKey) return { shown: false, reason: "no-model" };
+  if (!current("predictionsEnabled", revision)) return { shown: false, reason: "disabled" };
+  if (!takeCompletionSlot("suggestion", SUGGESTIONS_PER_MINUTE)) {
+    return { shown: false, reason: "rate-limited" };
+  }
   const model = models.find((entry) => entry.key === resolved.modelKey);
   const result = await pi.agent.complete({
     modelKey: resolved.modelKey,
-    system: settings.predictionPrompt,
+    system: multiple ? `${settings.predictionPrompt}\n\nOutput format overrides any single-message rule above: return a JSON array of 0–3 distinct plausible next messages, best first. Use no Markdown or commentary. Do not pad the list.` : settings.predictionPrompt,
     thinkingLevel: pickThinkingLevel(settings.predictionThinkingLevel, model),
     messages: [{ role: "user", content: renderSuggestionExcerpt(context) }],
   });
-  const text = normalizeSuggestion(result?.text);
-  if (!text) return { shown: false, reason: "empty" };
+  const candidates = multiple ? parseCandidates(result?.text, normalizeSuggestion) : [normalizeSuggestion(result?.text)].filter(Boolean);
+  if (!candidates.length) return { shown: false, reason: "empty" };
 
-  const channel = composerSuggestChannel();
-  if (!channel) return { shown: false, reason: "host-unsupported" };
-  let answer;
-  try {
-    answer = await channel.suggest({
-      sessionId,
-      turnId,
-      text,
-      ttlMs: SUGGESTION_TTL_MS,
-    });
-  } catch (error) {
-    // A refusal here is almost always the permission: the host classifies
-    // `composer.suggest` as a grant it confirms at install, so a plugin that was
-    // loaded before it declared the permission is refused. Record it, and let
-    // the window say so instead of looking like a suggestion that never came.
-    lastSuggestionFailure = String(error?.code ?? error?.message ?? error);
-    throw error;
-  }
-  lastSuggestionFailure = "";
-  const shown = answer?.shown === true;
-  return {
-    shown,
-    reason: asString(answer?.reason, "") || (shown ? "shown" : "rejected"),
-    text,
-    modelKey: resolved.modelKey,
-  };
+  return suggestionEffect(async () => {
+    if (!current("predictionsEnabled", revision)) return { shown: false, reason: "disabled" };
+    let answer;
+    try {
+      answer = multiple
+        ? await channel.suggestCandidates({ target, candidates, ttlMs: SUGGESTION_TTL_MS })
+        : await channel.suggest({ sessionId, turnId, text: candidates[0], ttlMs: SUGGESTION_TTL_MS });
+    } catch (error) {
+      lastSuggestionFailure = readFailure(error);
+      throw error;
+    }
+    lastSuggestionFailure = "";
+    const shown = answer?.shown === true;
+    return { shown, reason: asString(answer?.reason, "") || (shown ? "shown" : "rejected"), text: candidates[0], modelKey: resolved.modelKey };
+  });
 }
 /**
  * The event entry point.
@@ -644,10 +675,12 @@ function normalizeGeneratedTitle(value, maxChars) {
  * It mirrors the reference plugin's template so the same prompt instructions
  * keep working: the prompt is the system message, this renders the excerpt.
  */
-function renderTitleExcerpt(context) {
+function renderTitleExcerpt(context, maxChars, immediate) {
   const userPrompt = String(context?.userPrompt ?? "").trim();
-  const assistantReply = String(context?.assistantReply ?? "").trim();
+  const assistantReply = immediate ? "" : String(context?.assistantReply ?? "").trim();
   return [
+    `Title character budget: ${maxChars}`,
+    "",
     "User prompt:",
     userPrompt,
     "",
@@ -670,10 +703,12 @@ const pendingTitleTurns = new Map();
  * rename always wins. `expectedTitle` makes the write a compare-and-set, so a
  * rename that lands while the model is thinking is not overwritten.
  */
-async function generateSessionTitle(payload) {
+async function generateSessionTitle(payload, immediate) {
+  const revision = revisions.titlesEnabled;
   const settings = await readSettings();
-  if (!settings.titlesEnabled) return { updated: false, reason: "disabled" };
-  if (payload?.reason !== "completed") return { updated: false, reason: "not-completed" };
+  if (!current("titlesEnabled", revision)) return { updated: false, reason: "disabled" };
+  if (!immediate && payload?.reason !== "completed") return { updated: false, reason: "not-completed" };
+  if (immediate && !asString(payload?.messageId, "").trim()) return { updated: false, reason: "invalid-event" };
   const sessionId = asString(payload?.sessionId, "").trim();
   const turnId = asString(payload?.turnId, "").trim();
   if (!sessionId || !turnId) return { updated: false, reason: "invalid-event" };
@@ -683,7 +718,7 @@ async function generateSessionTitle(payload) {
   if (titlesInFlight.has(sessionId)) {
     // A second turn landing while one title is being written: keep the newest
     // and let the running call finish first, so two titles never race.
-    pendingTitleTurns.set(sessionId, payload);
+    pendingTitleTurns.set(sessionId, { payload, immediate });
     return { updated: false, reason: "queued" };
   }
   titledTurns.add(turnKey);
@@ -693,21 +728,28 @@ async function generateSessionTitle(payload) {
   try {
     const context = await pi.session.getAutoTitleContext({ sessionId });
     if (!context) return { updated: false, reason: "not-eligible" };
-    if (!takeCompletionSlot("title", TITLES_PER_MINUTE)) {
-      return { updated: false, reason: "rate-limited" };
+    if (!current("titlesEnabled", revision)) return { updated: false, reason: "disabled" };
+    let modelKey;
+    const shortPath = immediate ? pathTitle(context.userPrompt) : "";
+    let title = shortPath ? Array.from(shortPath).slice(0, settings.titleMaxChars).join("") : "";
+    if (!title) {
+      const models = await listModels();
+      const resolved = await resolveCompletionModel(models, settings.titleModelKey, immediate ? context.modelKey ?? "" : undefined);
+      if (!resolved.modelKey) return { updated: false, reason: "no-model" };
+      if (!current("titlesEnabled", revision)) return { updated: false, reason: "disabled" };
+      if (!takeCompletionSlot("title", TITLES_PER_MINUTE)) return { updated: false, reason: "rate-limited" };
+      modelKey = resolved.modelKey;
+      const model = models.find((entry) => entry.key === modelKey);
+      const result = await pi.agent.complete({
+        modelKey,
+        system: immediate ? `${settings.titlePrompt}\nDescribe only what the user stated. If the message only refers to a file or folder, use its short name without inventing a task.` : settings.titlePrompt,
+        thinkingLevel: pickThinkingLevel(settings.titleThinkingLevel, model),
+        messages: [{ role: "user", content: renderTitleExcerpt(context, settings.titleMaxChars, immediate) }],
+      });
+      title = normalizeGeneratedTitle(result?.text, settings.titleMaxChars);
     }
-    const models = await listModels();
-    const resolved = await resolveCompletionModel(models, settings.titleModelKey);
-    if (!resolved.modelKey) return { updated: false, reason: "no-model" };
-    const model = models.find((entry) => entry.key === resolved.modelKey);
-    const result = await pi.agent.complete({
-      modelKey: resolved.modelKey,
-      system: settings.titlePrompt,
-      thinkingLevel: pickThinkingLevel(settings.titleThinkingLevel, model),
-      messages: [{ role: "user", content: renderTitleExcerpt(context) }],
-    });
-    const title = normalizeGeneratedTitle(result?.text, settings.titleMaxChars);
     if (!title) return { updated: false, reason: "empty-title" };
+    if (!current("titlesEnabled", revision)) return { updated: false, reason: "disabled" };
     const write = await pi.session.setAutoTitle({
       sessionId,
       expectedTitle: context.expectedTitle,
@@ -717,14 +759,14 @@ async function generateSessionTitle(payload) {
       updated: write?.updated === true,
       reason: write?.updated === true ? "written" : "rejected",
       title,
-      modelKey: resolved.modelKey,
+      modelKey,
     };
   } finally {
     titlesInFlight.delete(sessionId);
     const pending = pendingTitleTurns.get(sessionId);
     if (pending) {
       pendingTitleTurns.delete(sessionId);
-      void runTitleForTurn(pending);
+      void runTitleForTurn(pending.payload, pending.immediate);
     }
   }
 }
@@ -735,8 +777,8 @@ async function generateSessionTitle(payload) {
  * A title is background work: the host must not see its failure as an unhandled
  * rejection, and one failing turn must not stop later ones.
  */
-function runTitleForTurn(payload) {
-  return generateSessionTitle(payload).catch((error) => {
+function runTitleForTurn(payload, immediate = false) {
+  return generateSessionTitle(payload, immediate).catch((error) => {
     console.error(
       `[official-enhancements] title generation failed: ${error?.message ?? error}`,
     );
@@ -789,6 +831,8 @@ async function state() {
     // the last hand-off was refused. The window says either outright instead of
     // leaving a switch that looks broken but reports nothing.
     suggestionSupported: composerSuggestChannel() !== null,
+    multipleSuggestions: hostCapabilities.composerSuggestionCandidates === true,
+    immediateTitles: hostCapabilities.sessionUserMessagePersisted === true,
     suggestionFailure: lastSuggestionFailure,
     titlesPerMinute: TITLES_PER_MINUTE,
     // Offered while no model is pinned; the plugin validates the choice against
@@ -916,13 +960,7 @@ async function registerCommands() {
   });
 }
 
-/**
- * Every completed turn is a chance to name its session.
- *
- * The listener is registered on load and removed on unload: the host keeps the
- * handler across a crash otherwise, and an unloaded plugin must not keep
- * spending completions.
- */
+/** Resolve support before subscribing: listening to an unknown name is not discovery. */
 async function onLoad() {
   await memoryService?.dispose();
   const loadedMemory = createMemoryService(pi);
@@ -944,8 +982,14 @@ async function onLoad() {
   completionBudget.windowStart = 0;
   completionBudget.used = 0;
   completionBudget.byPurpose = Object.create(null);
+  try { hostCapabilities = (await pi.app?.getCapabilities?.()) ?? {}; }
+  catch { hostCapabilities = {}; }
+  running = true;
   try {
     pi.events.on("session:turnEnded", onSessionTurnEnded);
+    if (hostCapabilities.sessionUserMessagePersisted === true) {
+      pi.events.on("session:userMessagePersisted", onUserMessagePersisted);
+    }
   } catch (error) {
     pi.ui?.showToast?.(`Enhancements: titles unavailable (${error?.code ?? error})`, "warn");
   }
@@ -960,12 +1004,19 @@ async function onLoad() {
 
 /** The host event hook; kept named so it can be removed on unload. */
 function onSessionTurnEnded(payload) {
-  // Two consumers of one turn: the title names the session, the suggestion
-  // offers the next message. Either can be switched off, and neither may fail
-  // the other.
-  return Promise.all([runTitleForTurn(payload), runSuggestionForTurn(payload)]);
+  return Promise.all([
+    hostCapabilities.sessionUserMessagePersisted === true ? null : runTitleForTurn(payload),
+    runSuggestionForTurn(payload),
+  ]);
+}
+
+function onUserMessagePersisted(payload) {
+  return runTitleForTurn(payload, true);
 }
 async function onUnload() {
+  running = false;
+  revisions.predictionsEnabled++;
+  revisions.titlesEnabled++;
   const closingMemory = memoryService;
   memoryService = null;
   memoryToolAvailable = false;
@@ -979,14 +1030,9 @@ async function onUnload() {
   titledTurns.clear();
   titlesInFlight.clear();
   pendingTitleTurns.clear();
-  // The host drops a plugin's suggestion when it unloads; asking first keeps
-  // that true even when this hook runs after the shell stopped listening.
+  await clearSuggestions();
   try {
-    await composerSuggestChannel()?.clearSuggestion?.();
-  } catch {
-    // Best effort: teardown must not fail on a host that never showed one.
-  }
-  try {
+    pi.events?.off?.("session:userMessagePersisted", onUserMessagePersisted);
     pi.events?.off?.("session:turnEnded", onSessionTurnEnded);
   } catch {
     // Best effort: teardown must not fail on a listener that never registered.

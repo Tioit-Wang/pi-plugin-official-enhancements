@@ -50,12 +50,12 @@ prompt is capped at 8,000 characters.
 
 ## Next-message suggestion
 
-The suggestion is offered when a turn ends — you send, the assistant answers —
-and never while you type. One completion per turn, at most one suggestion per
-turn, handed to the host's composer suggestion channel: the host draws it in the
-composer's placeholder slot, accepts it with `Tab`, drops it with `Esc`, and
-clears it as soon as the draft is not empty, the turn goes stale, or the session
-changes. The plugin draws nothing itself; the composer has one owner.
+After a completed turn the plugin spends one model completion at most. On a
+host with candidate support, it first asks for an eligible Composer target and
+then submits up to three distinct suggestions for that target. Click the arrows
+or press Up/Down to switch; `Tab` fills the draft, and `Esc` dismisses the group.
+Older hosts display one suggestion. In either case the host owns display,
+keyboard handling and stale-result rejection.
 
 Which model writes it, in order:
 
@@ -114,12 +114,14 @@ makes one small completion so a misconfigured provider is visible early.
 Modelled on `vastsa/pi-session-title-plugin`, and using the host's dedicated
 contract (ADR 0323) rather than a general transcript read:
 
-- The plugin listens for `session:turnEnded`. Only `reason: "completed"` turns
-  are titled; aborted and failed turns are not.
-- `session.getAutoTitleContext({ sessionId })` decides eligibility: it answers
-  `null` once the stored title is no longer a placeholder, so a manual rename —
-  or an earlier title — always wins. It returns only the first user message and
-  the first reply, each bounded.
+- On a host that advertises the saved-message event for this plugin, title
+  generation starts on `session:userMessagePersisted`, without waiting for a
+  reply. It uses only the first user message; a path-only message uses the last
+  path component directly, without reading the file or asking a model.
+- Otherwise, the plugin uses `session:turnEnded` after a completed turn, with
+  the first user message and first reply as context. Only one path is active.
+- `session.getAutoTitleContext({ sessionId })` answers `null` once the host
+  no longer considers the title a placeholder.
 - The reply is cleaned the way the reference plugin cleans it: a `Title:` label,
   wrapping quotes or brackets, collapsed whitespace and trailing punctuation are
   stripped, then the text is cut to the configured length (48 by default, 16–80,
@@ -278,10 +280,11 @@ what is valid and the page renders the value that came back:
 |---|---|
 | `ui.panel` | The settings window |
 | `composer.transform` | The **Enhance prompt** action |
-| `composer.suggest` | The one-line suggestion offered in the composer placeholder (medium risk) |
+| `composer.suggest` | Offers native Composer suggestions (single or grouped) |
 | `session.read.all` | Read any live session (ADR 0339): the conversation's model, and the tail a suggestion is written from |
 | `agent.complete` | The suggestion, enhancement, titles, and the model test |
 | `session.autoTitle` | The bounded first-turn excerpt a title is written from, and the compare-and-set title write |
+| `session.observe` | Receives the saved-user-message event for immediate titles; grants no transcript access |
 | `agent.tool.register` | The host-bound memory tool; its backend enforces all memory switches and scopes |
 
 `session.read.all`, `agent.complete`, `session.autoTitle` and
@@ -302,6 +305,9 @@ declare plain `session.read`, and it writes nothing back to a session.
 `engines.piDesktop` is `>=0.22.0-beta.4`, the first release carrying
 `session.read.all`; an older host rejects the manifest instead of installing a
 plugin whose read would be denied.
+Installation also requires a validator that recognizes `session.observe`. If
+the host offers no saved-message event for this plugin, the runtime falls back
+to completed turns; this is not a way to bypass old installers' validation.
 
 ## Development
 
@@ -315,6 +321,7 @@ node build.mjs               # bundle the settings window
 node --test --test-timeout=60000 scripts/build.test.mjs # generated page regression
 node scripts/smoke.mjs       # main.js contract against a fake host
 node --test --test-timeout=60000 scripts/memory.test.mjs scripts/memory-host.test.mjs
+node --test scripts/host-platform.test.mjs
 node --test --test-timeout=60000 scripts/memory-ui.test.mjs # isolated Electron; no running PI or provider
 node "$PI_DESKTOP_ROOT/packages/plugin-devkit/dist/cli.js" check .
 ```

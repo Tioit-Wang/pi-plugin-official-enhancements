@@ -59,6 +59,7 @@
     "agent.complete",
     "session.read.all",
     "session.autoTitle",
+    "session.observe",
     "composer.suggest",
     "agent.tool.register"
   ],

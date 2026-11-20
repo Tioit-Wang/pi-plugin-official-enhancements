@@ -487,7 +487,7 @@ function App() {
       {
         title: "Next-message suggestion",
         description:
-          "When the assistant finishes a turn, propose the message you are most likely to send next. Tab accepts it in the composer; Esc drops it.",
+          state.multipleSuggestions ? "Offers up to three follow-ups after a completed turn. Use ↑ / ↓ to switch, Tab to fill the draft, or Esc to dismiss." : "Offers one follow-up after a completed turn. Tab fills the draft; Esc dismisses it.",
         on: settings.predictionsEnabled,
         busy,
         onToggle: () =>
@@ -583,7 +583,7 @@ function App() {
       Capability,
       {
         title: "Session titles",
-        description: "Names a session from its first exchange, replacing the placeholder title.",
+        description: state.immediateTitles ? "Starts naming a new session as soon as its first message is saved." : "Names a session after a completed turn while it still has its placeholder title.",
         on: settings.titlesEnabled,
         busy,
         onToggle: () =>
@@ -599,7 +599,7 @@ function App() {
         thinkingLevel: settings.titleThinkingLevel,
         disabled: busy,
         inheritLabel: `Session model (${sessionLabel})`,
-        hint: `The host offers a title after each completed turn while the stored title is still its placeholder, so a manual rename always wins. At most ${state.titlesPerMinute ?? 3} titles a minute.`,
+        hint: `A manual rename always wins. At most ${state.titlesPerMinute ?? 3} title model requests a minute.`,
       }),
       h(
         Field,
@@ -623,7 +623,7 @@ function App() {
         onChange: (next) => setPrompts((current) => ({ ...(current ?? {}), titlePrompt: next })),
         maxChars: promptMaxChars,
         disabled: savingPrompts,
-        hint: "Sent as the system instruction. The first user message and the first reply are sent as the message.",
+        hint: state.immediateTitles ? "Sent as the system instruction. The first user message is sent as the message." : "Sent as the system instruction. The first user message and first reply are sent as the message.",
       }),
     ),
     h(
