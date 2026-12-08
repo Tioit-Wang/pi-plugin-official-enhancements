@@ -108,6 +108,9 @@ attachments, no paths. The plugin sends that draft to the configured model (or
 the app default) with a rewrite instruction and returns the rewritten text; the
 host applies it to the composer with one-step undo. The **Test model** button
 makes one small completion so a misconfigured provider is visible early.
+When disabled, no rewrite or model test starts, and pending results are ignored.
+The installed host still lists the manifest-declared Composer action; trying
+it while off explains how to enable it again.
 
 ## Session titles
 
@@ -120,6 +123,9 @@ contract (ADR 0323) rather than a general transcript read:
   `null` once the stored title is no longer a placeholder, so a manual rename —
   or an earlier title — always wins. It returns only the first user message and
   the first reply, each bounded.
+  A nonempty path-only first message is eligible. The built-in instruction uses
+  an established topic if the reply makes it clear, otherwise a short file or
+  folder name without inventing a task. Title generation does not open the file.
 - The reply is cleaned the way the reference plugin cleans it: a `Title:` label,
   wrapping quotes or brackets, collapsed whitespace and trailing punctuation are
   stripped, then the text is cut to the configured length (48 by default, 16–80,
@@ -305,17 +311,17 @@ plugin whose read would be denied.
 
 ## Development
 
-Use the existing PI-Desktop development environment for React, esbuild,
-Tailwind, and Electron. `PI_DESKTOP_ROOT` below denotes that checkout's path;
-the plugin does not include a second dependency installation.
+Use the existing PI-Desktop development environment for React, esbuild and
+Electron. `PI_DESKTOP_ROOT` below denotes that checkout's path; the plugin does
+not include a second dependency installation.
 
 ```bash
-node scripts/build-css.mjs   # compile src/view/styles.css -> dist/view.css
+node build.mjs               # copy the stylesheet, bundle the settings window
 node build.mjs               # bundle the settings window
 node --test --test-timeout=60000 scripts/build.test.mjs # generated page regression
 node scripts/smoke.mjs       # main.js contract against a fake host
 node --test --test-timeout=60000 scripts/memory.test.mjs scripts/memory-host.test.mjs
-node --test --test-timeout=60000 scripts/memory-ui.test.mjs # isolated Electron; no running PI or provider
+node --test --test-timeout=60000 scripts/enhancement-controls.test.mjs scripts/memory-ui.test.mjs
 node "$PI_DESKTOP_ROOT/packages/plugin-devkit/dist/cli.js" check .
 ```
 

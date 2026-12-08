@@ -2,8 +2,18 @@
   "schemaVersion": 1,
   "id": "pi.official-enhancements",
   "name": "Official Enhancements",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Composer suggestions, prompt enhancement, session titles, and optional local memory at user and project levels, with manual management, independently controlled AI recall and writes, and supersession history instead of destructive edits.",
+  "i18n": {
+    "en": {
+      "name": "Official Enhancements",
+      "description": "Next-message suggestions, prompt enhancement, session titles, and optional local memory."
+    },
+    "zh-CN": {
+      "name": "官方增强功能",
+      "description": "提供后续消息建议、提示词增强、自动会话标题和可选的本地记忆。"
+    }
+  },
   "author": "PI-Desktop",
   "main": "main.js",
   "ui": {

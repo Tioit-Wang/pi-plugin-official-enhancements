@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.11.0 — 2026-12-08
+
+- Redesign the settings panel. It now opens as a rail plus a page — Capabilities
+  (overview, next-message suggestion, prompt enhancement, session titles) and
+  Workspace (memory, about) — instead of one long column. Each capability page
+  carries its own switch, model, reasoning level, and instruction, and the
+  instruction prompt sits behind a disclosure so it never competes with the
+  switch.
+- Rebuild the panel's visual system on the host's own settings tokens: tonal
+  tiles instead of rings, a raised layer for the active pill, filled fields that
+  lift only while focused, and the host's 32x20 switch. Both appearances come
+  from one rule set, so nothing depends on rule order.
+- Drop the Tailwind compile step. The panel is now one hand-written stylesheet,
+  which also removes a build that silently emitted utilities for class names it
+  found inside JavaScript strings.
+- Fail the panel build when a placeholder is not inlined. The script slot once
+  stopped matching while the build still printed a size, so the page shipped
+  blank.
+
+
 ## 0.10.0 — 2026-11-04
 
 - Fix the next-message suggestion never appearing. Two independent defects kept

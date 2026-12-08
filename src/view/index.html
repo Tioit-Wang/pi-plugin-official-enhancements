@@ -18,13 +18,16 @@
       html, body { height: 100%; }
       body {
         margin: 0;
+        box-sizing: border-box;
+        overflow: hidden;
         padding: calc(var(--pi-plugin-titlebar-height, 0px) + 12px) 12px 12px;
         font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
         background: #ffffff;
         color: #18181b;
       }
       :root[data-base="dark"] body { background: #18181b; color: #fafafa; }
-      #root { min-height: 100%; }
+      /* Scroll below the titlebar; even moving content must not enter the drag band. */
+      #root { height: 100%; overflow: auto; }
     </style>
     <style><!--VIEW_STYLE--></style>
   </head>

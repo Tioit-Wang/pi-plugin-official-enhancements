@@ -18,12 +18,23 @@ export function applyAppearance(appearance) {
   document.documentElement.style.colorScheme = base;
 }
 
-/** Subscribe once and resolve the current appearance. */
-export function watchAppearance(bridge) {
-  const onAppearance = (appearance) => applyAppearance(appearance);
-  bridge?.on?.("appearance:changed", onAppearance);
-  bridge
-    ?.invoke?.("app.getAppearance")
-    .then(onAppearance)
-    .catch(() => applyAppearance(null));
+/** Subscribe once without letting a late initial read replace a newer event. */
+export function watchAppearance(bridge, onLocale) {
+  let active = true;
+  let eventSeen = false;
+  const apply = (appearance) => {
+    if (!active) return;
+    applyAppearance(appearance);
+    onLocale?.(appearance);
+  };
+  const onAppearance = (appearance) => { eventSeen = true; apply(appearance); };
+  const unsubscribe = bridge?.on?.("appearance:changed", onAppearance);
+  Promise.resolve().then(() => bridge?.invoke?.("app.getAppearance", {}))
+    .catch(() => null)
+    .then((appearance) => { if (!eventSeen) apply(appearance); });
+  return () => {
+    active = false;
+    if (typeof unsubscribe === "function") unsubscribe();
+    else bridge?.off?.("appearance:changed", onAppearance);
+  };
 }

@@ -8,6 +8,8 @@ const en = {
   project: "Project",
   userHint: "Shared across projects and sessions in this local PI profile.",
   projectHint: "Shared only by sessions in the current project.",
+  both: "Both",
+  none: "Neither",
   aiReadEnabled: "AI recall",
   aiReadHint: "Let the assistant look up relevant memories when needed.",
   aiWriteEnabled: "AI write",
@@ -56,7 +58,7 @@ const en = {
 
 const zh = {
   title: "记忆",
-  description: "按用户、项目、会话三个级别保存常用偏好和事实。",
+  description: "按用户和项目两个级别保存常用偏好和事实。",
   enabled: "启用记忆",
   disabledHint: "AI 记忆功能已关闭。仍可在下方管理已保存的记忆。",
   scopeHeading: "可用级别",
@@ -64,6 +66,8 @@ const zh = {
   project: "项目级别",
   userHint: "在此本地 PI 配置中的所有项目、会话间共享。",
   projectHint: "仅在当前项目的会话间共享。",
+  both: "两者",
+  none: "都关闭",
   aiReadEnabled: "AI 召回",
   aiReadHint: "允许助手按需检索相关记忆。",
   aiWriteEnabled: "AI 写入",
@@ -92,7 +96,7 @@ const zh = {
   noResults: "没有匹配的记忆。",
   edit: "编辑",
   remove: "删除",
-  confirmDelete: "确认删除这条记忆？此操作不可撤销。",
+  confirmDelete: "确认删除这条记忆？条目将失效，但会保留历史记录。",
   confirm: "确认删除",
   manual: "手动",
   ai: "AI",
@@ -112,4 +116,24 @@ const zh = {
 
 export function memoryCopy(locale) {
   return typeof locale === "string" && locale.toLowerCase().startsWith("zh") ? zh : en;
+}
+
+const zhErrors = {
+  MEMORY_CANCELLED: "记忆操作已取消。",
+  MEMORY_CAPACITY: "记忆或待确认提案已达上限。请清理条目或处理待确认提案后重试。",
+  MEMORY_CONFLICT: "记忆已变化或与现有条目重复。请刷新后重试。",
+  MEMORY_CONTEXT_CHANGED: "当前项目或会话已切换。请刷新后再操作。",
+  MEMORY_INVALID_INPUT: "记忆操作的输入无效。请检查内容和长度。",
+  MEMORY_NO_PROJECT: "当前会话未关联项目。",
+  MEMORY_NOT_FOUND: "该记忆或提案已不存在。请刷新列表。",
+  MEMORY_STORAGE_INVALID: "记忆存储无效或版本不受支持，原文件未被覆盖。",
+  MEMORY_STORAGE_IO: "无法读写记忆。请检查插件数据目录的权限后重试。",
+  MEMORY_UNAVAILABLE: "记忆功能不可用。请重新加载插件后重试。",
+};
+
+export function memoryError(locale, error) {
+  const copy = memoryCopy(locale);
+  if (copy === en && error?.message) return error.message;
+  return (copy === zh && Object.hasOwn(zhErrors, error?.code) ? zhErrors[error.code] : null)
+    ?? (error?.code ? `${copy.error} (${error.code})` : copy.error);
 }
