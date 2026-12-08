@@ -104,5 +104,5 @@ test("panel management and the declared agent tool share durable memory through 
   const manual = await plugin.onPanelInvoke("memory.save", { context: withoutGrant.context, scope: "user", content: "Manual management without tool access" });
   assert.equal(manual.ok, true);
   assert.equal(manual.toolAvailable, false);
-  assert.equal((await plugin.onPanelInvoke("enhancements.panelState")).apiVersion, 3);
+  assert.equal((await plugin.onPanelInvoke("enhancements.panelState")).apiVersion, 4);
 });

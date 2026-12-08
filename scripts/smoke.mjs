@@ -398,7 +398,7 @@ assert.equal(suggestions.length - beforeBudget, 3, "the fourth suggestion in a m
 await plugin.onPanelInvoke("enhancements.saveSettings", { promptEnhancementEnabled: false });
 await assert.rejects(
   () => plugin.onComposerTransform({ id: "enhance", text: "hello" }),
-  /disabled/,
+  { code: "ENHANCEMENT_DISABLED" },
   "the transform refuses while the switch is off",
 );
 
@@ -424,7 +424,7 @@ assert.match(savedPrompts.settings.titlePrompt, /^You name a conversation/, "an 
 const withPrompts = await plugin.onPanelInvoke("enhancements.panelState", {});
 // The window refuses to trust an answer without this marker: it would come from
 // an older `main.js`, which discards the setting keys it does not know.
-assert.equal(withPrompts.apiVersion, 3, "state carries the shape version");
+assert.equal(withPrompts.apiVersion, 4, "state carries the shape version");
 for (const key of ["predictionPrompt", "enhancementPrompt", "titlePrompt"]) {
   assert.match(withPrompts.promptDefaults[key], /\S/, `${key} ships a built-in instruction`);
   assert.match(withPrompts.settings[key], /\S/, `${key} is never empty in state`);
@@ -475,6 +475,7 @@ assert.equal(titleWrites[0].title, "Rewrite: do the thing", "the label, quotes a
 assert.equal(completions.at(-1).modelKey, "acme/session", "titles use the session model by default");
 assert.equal(completions.at(-1).system, savedPrompts.settings.titlePrompt, "the title prompt is used");
 assert.match(completions.at(-1).messages[0].content, /User prompt:\nplease refactor the composer/);
+assert.match(completions.at(-1).messages[0].content, /Title character budget: \d+/);
 assert.match(completions.at(-1).messages[0].content, /Assistant response \(if available\):/);
 
 // The same turn is considered once, however often the host repeats the event.

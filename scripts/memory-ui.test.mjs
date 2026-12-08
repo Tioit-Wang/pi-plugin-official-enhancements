@@ -147,7 +147,7 @@ const run = async () => {
   await setValue(input("记忆内容"), "Preserve this failed draft");
   nextReply = async () => ({ ok: false, code: "MEMORY_CONTEXT_CHANGED", message: "The session changed; refresh before saving." });
   await click("添加记忆");
-  assert(container.querySelector('[role="alert"]').textContent.includes("refresh"), "Backend errors are visible");
+  assert(container.querySelector('[role="alert"]').textContent.includes("请刷新"), "Backend errors are localized");
   assert(input("记忆内容").value === "Preserve this failed draft", "Failed save preserves text without automatic retry");
   assert(state.entries.length === 0, "Failed save does not invent a row");
   await click("刷新");
