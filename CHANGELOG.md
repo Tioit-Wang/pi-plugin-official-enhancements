@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.1 — 2026-12-08
+
+- Stop drawing a second divider: the page header no longer carries a rule, and a
+  card made only of rows now dissolves into the page, so each row is one tile and
+  the gap between tiles replaces the hairline that used to draw twice.
+- Reserve the host's titlebar band from `--pi-plugin-titlebar-height` instead of a
+  fixed inset, so nothing of ours lands under the window controls a detached panel
+  paints there.
+
 ## 0.11.0 — 2026-12-08
 
 - Redesign the settings panel. It now opens as a rail plus a page — Capabilities
