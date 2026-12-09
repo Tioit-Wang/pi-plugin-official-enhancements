@@ -1,13 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { watchAppearance } from "./appearance.js";
+import { applyPreferredAppearance, watchAppearance } from "./appearance.js";
 import { panelCopy, panelError, panelLocale } from "./copy.js";
 import { Icon } from "./icons.jsx";
 import { Badge, Card, Disclosure, Field, Notice, Row, Switch } from "./components.jsx";
 import { MemoryPanel } from "./MemoryPanel.jsx";
 
 const bridge = window.pluginBridge;
-const EXPECTED_API = 4;
+const EXPECTED_API = 5;
+/** Long enough that one sentence is one write, short enough to never be lost. */
+const PROMPT_SAVE_DELAY_MS = 600;
 const PROMPT_KEYS = ["predictionPrompt", "enhancementPrompt", "titlePrompt"];
 const PROMPT_FIELD = {
   predictionPrompt: "prediction-prompt",
@@ -44,7 +46,7 @@ function Status({ status, copy }) {
   return <Notice tone={tone}>{text}</Notice>;
 }
 
-function ModelPicker({ copy, models, allLevels, prefix, settings, sessionLabel, disabled, inheritLabel, hint, onChange }) {
+function ModelPicker({ copy, models, allLevels, prefix, settings, disabled, inheritLabel, hint, onChange }) {
   const value = settings[`${prefix}ModelKey`];
   const thinkingLevel = settings[`${prefix}ThinkingLevel`];
   const selected = models.find((model) => model.key === value);
@@ -79,7 +81,7 @@ function ModelPicker({ copy, models, allLevels, prefix, settings, sessionLabel, 
           disabled={disabled || !levels.length}
           onChange={(event) => onChange({ modelKey: value ?? "", thinkingLevel: event.target.value })}
         >
-          <option value="">{copy.modelDefault}</option>
+          <option value="">{copy.thinkingDefault}</option>
           {levels.map((level) => (
             <option key={level} value={level}>
               {copy.levels[level] ?? level}
@@ -91,13 +93,23 @@ function ModelPicker({ copy, models, allLevels, prefix, settings, sessionLabel, 
   );
 }
 
-function PromptEditor({ copy, fieldId, settingKey, label, value, maxChars, hint, disabled, onChange }) {
+/**
+ * One instruction prompt.
+ *
+ * There is no Save button: the editor writes itself a moment after typing
+ * stops, and its own hint says so. An emptied field is not written — the plugin
+ * would treat an empty instruction as "keep what you had" — so leaving it blank
+ * restores the built-in text instead, which is the one thing the old Restore
+ * button did.
+ */
+function PromptEditor({ copy, fieldId, settingKey, label, value, maxChars, hint, disabled, onChange, onBlur }) {
+  const blank = value.trim().length === 0;
   return (
     <Field
       label={label}
       htmlFor={fieldId}
       count={copy.promptDisclosure(value.length, maxChars)}
-      hint={hint}
+      hint={blank ? copy.promptBlankHint : hint}
     >
       <textarea
         id={fieldId}
@@ -108,6 +120,7 @@ function PromptEditor({ copy, fieldId, settingKey, label, value, maxChars, hint,
         disabled={disabled}
         maxLength={maxChars}
         onChange={(event) => onChange(settingKey, event.target.value)}
+        onBlur={() => onBlur?.(settingKey)}
       />
     </Field>
   );
@@ -121,7 +134,7 @@ function TitleLength({ copy, limits, value, disabled, onSave }) {
     const next = draft.trim() === "" ? value : Number(draft);
     const normalized = Number.isFinite(next) ? Math.min(limits.max, Math.max(limits.min, Math.round(next))) : value;
     setDraft(String(normalized));
-    if (normalized !== value && !(await onSave(normalized))) setDraft(String(value));
+    if (normalized !== value && (await onSave(normalized)) === false) setDraft(String(value));
   };
   return (
     <Field label={copy.titleLength} htmlFor="title-max-chars" hint={copy.titleLengthHint(limits.min, limits.max)}>
@@ -184,7 +197,7 @@ function App() {
   const [testing, setTesting] = useState(false);
   const [page, setPage] = useState("capabilities");
   const [openPrompts, setOpenPrompts] = useState(false);
-  const [memoryProposals, setMemoryProposals] = useState(0);
+  const [memoryOn, setMemoryOn] = useState(false);
 
   const load = useCallback(async () => {
     const { data, error } = await invoke("enhancements.panelState");
@@ -201,11 +214,33 @@ function App() {
   const settings = state?.settings;
   const stale = (state?.apiVersion ?? 0) < EXPECTED_API;
   const busy = !!pending || stale;
-  const dirtyKeys = prompts && settings ? PROMPT_KEYS.filter((key) => prompts[key] !== (settings[key] ?? "")) : [];
-
+  // Only text that would survive storage counts as pending: a blank editor is
+  // turned back into the built-in instruction when focus leaves it.
+  const dirtyKeys = prompts && settings
+    ? PROMPT_KEYS.filter((key) => prompts[key].trim() && prompts[key] !== (settings[key] ?? ""))
+    : [];
+  // The signature carries the text itself, not its length: replacing a word with
+  // another of the same length must still reschedule the write, or the timer
+  // would save the value it was scheduled with.
+  const dirtySignature = dirtyKeys.map((key) => `${key}#${prompts[key]}`).join("\u0000");
+  /**
+   * How many times the same unsaved text has been offered to the plugin.
+   *
+   * A write can be refused (a host error) or dropped (another write was in
+   * flight). Both leave the draft dirty with no state change to reschedule it,
+   * so the debounce effect re-arms itself a bounded number of times and then
+   * leaves the value on screen and the notice explaining why it did not land.
+   */
+  const retries = useRef({ signature: "", count: 0 });
+  const [retryTick, setRetryTick] = useState(0);
   async function save(partial, isPrompt = false) {
-    if (!settings || stale || writing.current) return false;
+    // `null` means "not attempted": the caller must not read it as a refusal.
+    if (!settings || stale || writing.current) return null;
+
     writing.current = true;
+    // What was submitted, so a keystroke that lands while this write is in
+    // flight is not replaced by the value the write returns.
+    const submitted = isPrompt ? { ...prompts } : null;
     setPending(isPrompt ? "prompts" : "settings");
     const report = isPrompt ? setPromptStatus : setStatus;
     report(null);
@@ -220,12 +255,20 @@ function App() {
       const dropped = keys.filter((key) => !saved || !Object.hasOwn(saved, key));
       if (dropped.length) {
         report({ key: "dropped", value: dropped });
+        // The running plugin drops keys it does not know, so these drafts can
+        // never be stored. Show what is stored instead of retrying forever, and
+        // reload so the window's shape notice takes over.
+        if (isPrompt) setPrompts(promptDraft(settings));
         await load();
         return false;
       }
       setState((current) => ({ ...current, settings: saved }));
       if (isPrompt) {
-        setPrompts(promptDraft(saved));
+        const stored = promptDraft(saved);
+        setPrompts((currentPrompts) => Object.fromEntries(PROMPT_KEYS.map((key) => [
+          key,
+          submitted && currentPrompts[key] !== submitted[key] ? currentPrompts[key] : stored[key],
+        ])));
         report({ key: "promptSaved", value: keys.length });
       } else report({ key: "saved" });
       return true;
@@ -234,6 +277,51 @@ function App() {
       setPending("");
     }
   }
+
+  /**
+   * Instruction edits save themselves.
+   *
+   * The delay is the debounce: a sentence typed over ten seconds is one write,
+   * and a window closed straight after typing still lands inside it. Nothing
+   * here announces a save button, because there is none to press.
+   */
+  useEffect(() => {
+    if (!dirtyKeys.length || stale) return undefined;
+    const timer = window.setTimeout(() => {
+      void save(Object.fromEntries(dirtyKeys.map((key) => [key, prompts[key]])), true).then((ok) => {
+        if (ok === true) {
+          retries.current = { signature: "", count: 0 };
+          return;
+        }
+        // Dropped or refused: offer the same text again, a bounded number of
+        // times, because nothing else about this render is going to change.
+        const seen = retries.current;
+        const count = seen.signature === dirtySignature ? seen.count : 0;
+        if (count >= 3) return;
+        retries.current = { signature: dirtySignature, count: count + 1 };
+        setRetryTick((tick) => tick + 1);
+      });
+    }, PROMPT_SAVE_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [dirtySignature, stale, state?.settings, retryTick]);
+
+  // Closing or hiding the window must not drop a write that is still inside the
+  // debounce window, so the same save runs once more on the way out.
+  useEffect(() => {
+    const flush = () => {
+      if (!dirtyKeys.length || stale) return;
+      void save(Object.fromEntries(dirtyKeys.map((key) => [key, prompts[key]])), true);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") flush();
+    };
+    window.addEventListener("beforeunload", flush);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("beforeunload", flush);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [dirtySignature, stale]);
 
   async function testModel() {
     setTesting(true);
@@ -276,7 +364,12 @@ function App() {
   }
 
   const models = state.models ?? [];
-  const sessionLabel = models.find((model) => model.key === state.sessionModelKey)?.label || state.sessionModelKey || copy.appModel;
+  // What the follow option will actually answer with: the open conversation's
+  // model, or — with no conversation open — the model the last one selected.
+  const modelLabel = (key) => (key ? models.find((model) => model.key === key)?.label || key : "");
+  const sessionLabel = modelLabel(state.sessionModelKey);
+  const recentLabel = modelLabel(state.recentModelKey);
+  const chainHint = copy.modelChainHint(sessionLabel, recentLabel);
   const current = CAPABILITIES.find((capability) => capability.id === page);
   const on = (capability) => !!settings[capability.toggle];
 
@@ -284,17 +377,16 @@ function App() {
     if (key === "promptEnhancementEnabled") setTestResult(null);
     void save({ [key]: !settings[key] });
   };
-  const picker = (prefix, inheritLabel, hint) => (
+  const picker = (prefix, hint) => (
     <ModelPicker
       copy={copy}
       models={models}
       allLevels={state.thinkingLevels ?? []}
       prefix={prefix}
       settings={settings}
-      sessionLabel={sessionLabel}
       disabled={busy}
-      inheritLabel={inheritLabel}
-      hint={hint}
+      inheritLabel={copy.followSession(sessionLabel)}
+      hint={hint ? `${hint} ${chainHint}` : chainHint}
       onChange={({ modelKey, thinkingLevel }) =>
         void save({ [`${prefix}ModelKey`]: modelKey, [`${prefix}ThinkingLevel`]: thinkingLevel })
       }
@@ -309,17 +401,28 @@ function App() {
       value={prompts[key]}
       maxChars={state.promptMaxChars ?? 8000}
       hint={hint}
-      disabled={busy}
+      // Only a stale plugin process makes the editor read-only. A write in
+      // flight must not disable it: disabling a focused textarea blurs it, and
+      // a blur on a blank field would refill it with the built-in text.
+      disabled={stale}
       onChange={(settingKey, value) => {
         setPrompts((currentPrompts) => ({ ...currentPrompts, [settingKey]: value }));
         setPromptStatus(null);
+      }}
+      onBlur={(settingKey) => {
+        // A blank instruction is never written. Leaving the field puts the
+        // built-in text back instead, and that text is what then saves — which
+        // is how a prompt returns to its default without a Restore button.
+        setPrompts((currentPrompts) => (currentPrompts[settingKey].trim()
+          ? currentPrompts
+          : { ...currentPrompts, [settingKey]: state.promptDefaults?.[settingKey] ?? currentPrompts[settingKey] }));
       }}
     />
   );
   const promptSection = (key) => (
     <Disclosure
       title={copy.instructionSection}
-      summary={copy.promptDisclosure(prompts[key].length, state.promptMaxChars ?? 8000)}
+      summary={pending === "prompts" ? copy.saving : copy.promptDisclosure(prompts[key].length, state.promptMaxChars ?? 8000)}
       open={openPrompts}
       onToggle={(event) => setOpenPrompts(event.currentTarget.open)}
     >
@@ -361,7 +464,7 @@ function App() {
           id="memory"
           icon="brain"
           label={copy.navMemory}
-          count={memoryProposals || null}
+          on={memoryOn}
           current={page === "memory"}
           onSelect={setPage}
         />
@@ -378,38 +481,14 @@ function App() {
     <div className="oe-app">
       <div className="oe-shell">{nav}</div>
       <div className="oe-main">
+        {/* No Save and no Restore: every value on this page is written as it is
+            set, so the header carries the title only. The action capsule the
+            host paints in the top-right corner of a detached panel therefore
+            has empty space under it too. */}
         <header className="oe-header">
           <div className="oe-header-text">
             <h1 className="oe-title">{copy.title}</h1>
             <p className="oe-subtitle">{copy.intro}</p>
-          </div>
-          <div className="oe-header-actions">
-            {dirtyKeys.length > 0 ? (
-              <span className="oe-badge is-warn">{copy.pendingChanges(dirtyKeys.length)}</span>
-            ) : null}
-            <button
-              type="button"
-              className="oe-btn oe-btn-ghost"
-              disabled={!state.promptDefaults || busy}
-              title={copy.defaultsHint}
-              onClick={() => {
-                setPrompts(promptDraft(state.promptDefaults));
-                setPromptStatus({ key: "defaultsLoaded", muted: true });
-              }}
-            >
-              {copy.defaults}
-            </button>
-            <button
-              type="button"
-              className="oe-btn oe-btn-primary"
-              disabled={!dirtyKeys.length || busy}
-              title={copy.saveHint}
-              onClick={() =>
-                void save(Object.fromEntries(dirtyKeys.map((key) => [key, prompts[key]])), true)
-              }
-            >
-              {pending === "prompts" ? copy.saving : copy.save}
-            </button>
           </div>
         </header>
 
@@ -477,12 +556,12 @@ function App() {
                 <div className="oe-stack">
                   <h3 className="oe-card-title">{copy.modelSection}</h3>
                   {current.id === "suggestion"
-                    ? picker("prediction", copy.sessionModel(sessionLabel), copy.suggestionHint(state.suggestionsPerMinute ?? 3))
+                    ? picker("prediction", copy.suggestionHint(state.suggestionsPerMinute ?? 3))
                     : null}
-                  {current.id === "enhancement" ? picker("enhancement", copy.appModel, null) : null}
-                  {current.id === "titles" ? (
-                    picker("title", copy.sessionModel(sessionLabel), copy.titlesHint(state.titlesPerMinute ?? 3))
-                  ) : null}
+                  {current.id === "enhancement" ? picker("enhancement", null) : null}
+                  {current.id === "titles"
+                    ? picker("title", copy.titlesHint(state.titlesPerMinute ?? 3))
+                    : null}
                 </div>
               ) : (
                 <p className="oe-hint">{copy.capabilityOffHint}</p>
@@ -514,7 +593,9 @@ function App() {
                   copy={copy}
                   limits={state.titleMaxCharsLimit ?? { min: 16, max: 80 }}
                   value={settings.titleMaxChars}
-                  disabled={busy}
+                  // A write in flight must not disable this field either: it
+                  // commits on blur, and disabling a focused input blurs it.
+                  disabled={stale}
                   onSave={(value) => save({ titleMaxChars: value })}
                 />
               </Card>
@@ -536,7 +617,7 @@ function App() {
               bridge={bridge}
               disabled={stale}
               locale={locale}
-              onProposalCount={setMemoryProposals}
+              onEnabled={setMemoryOn}
             />
           </div>
         ) : null}
@@ -562,6 +643,7 @@ function App() {
                   ["book", copy.permissionSession],
                   ["tag", copy.permissionTitle],
                   ["brain", copy.permissionTool],
+                  ["book", copy.permissionPrompt],
                 ].map(([icon, label]) => (
                   <li key={label} className="oe-permission">
                     <Icon name={icon} />
@@ -577,4 +659,9 @@ function App() {
   );
 }
 
+// The palette this page will most likely settle in is applied before React
+// mounts: the host paints the panel's window controls from the colours it can
+// sample at document-ready, and a page that switched appearance afterwards left
+// them painted for the other theme.
+applyPreferredAppearance();
 createRoot(document.getElementById("root")).render(<App />);

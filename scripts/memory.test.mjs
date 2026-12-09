@@ -18,7 +18,7 @@ const DEFAULT_SETTINGS = {
   aiWriteEnabled: false,
 };
 
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const directory = await mkdtemp(join(tmpdir(), "oe-memory-test-"));
   let active = { sessionId: "s-one", projectPath: "/projects/one" };
   let workspace = { path: "/projects/one", projectId: "p-one", name: "One" };
@@ -27,7 +27,7 @@ async function fixture(t) {
     session: { getActive: async () => active && { ...active } },
     workspace: { get: async () => workspace && { ...workspace } },
   };
-  let service = createMemoryService(api);
+  let service = createMemoryService(api, options);
   t.after(async () => {
     await service.dispose();
     await rm(directory, { recursive: true, force: true });
@@ -44,7 +44,7 @@ async function fixture(t) {
     setWorkspace(value) { workspace = value; },
     async restart() {
       await service.dispose();
-      service = createMemoryService(api);
+      service = createMemoryService(api, options);
       return service;
     },
     async add(scope, content) {
@@ -529,76 +529,159 @@ test("a same-title save supersedes the previous entry instead of deleting it", a
   assert.equal(third.entries.filter((entry) => entry.validUntil === null).length, 1);
 });
 
-test("user-level writes from the assistant are proposals the user must confirm", async (t) => {
+test("an assistant user-level save is in force immediately", async (t) => {
   const f = await fixture(t);
   await f.service.updateSettings({ enabled: true, aiWriteEnabled: true });
   const result = await f.service.execute({ action: "save", scope: "user", content: "Prefer pnpm everywhere." }, f.toolContext);
-  assert.equal(result.proposed, true);
-  assert.equal(result.proposal.content, "Prefer pnpm everywhere.");
-  assert.equal((await f.service.state()).entries.length, 0);
+  assert.equal(result.memory.scope, "user");
+  assert.equal(result.memory.content, "Prefer pnpm everywhere.");
+  assert.equal(result.memory.source, "ai");
 
-  // The user writes it from the panel, which is a direct mutation.
-  const { context } = await f.service.state();
-  const saved = await f.service.save({ context, scope: "user", content: "Prefer pnpm everywhere." });
-  assert.equal(saved.entries[0].source, "manual");
-});
-
-
-test("an assistant user-level save leaves a proposal the user can confirm", async (t) => {
-  const f = await fixture(t);
-  await f.service.updateSettings({ enabled: true, aiWriteEnabled: true });
-  const proposed = await f.service.execute({ action: "save", scope: "user", title: "称呼", content: "叫我王哥" }, f.toolContext);
-  assert.equal(proposed.proposed, true);
-  assert.equal(proposed.proposal.content, "叫我王哥");
-
-  // The proposal is durable: it survives a reload instead of vanishing with the tool result.
+  // Nothing is queued: the entry is listed, recalled, and durable at once.
+  const state = await f.service.state();
+  assert.equal(state.entries.length, 1);
+  assert.equal(state.entries[0].content, "Prefer pnpm everywhere.");
+  assert.deepEqual(state.proposals, undefined);
   const persisted = JSON.parse(await readFile(join(f.directory, "memory.v1.json"), "utf8"));
-  assert.equal(persisted.proposals.length, 1);
-  assert.equal((await f.service.state()).entries.length, 0);
-
-  // Nothing is injected until the user accepts it.
-  assert.deepEqual(contents(await f.recall()), []);
-
-  const pendingId = (await f.service.state()).proposals[0].id;
-  const after = await f.service.acceptProposal({ id: pendingId });
-  assert.equal(after.entries.length, 1);
-  assert.equal(after.entries[0].content, "叫我王哥");
-  assert.equal(after.entries[0].source, "manual");
-  assert.deepEqual(after.proposals, []);
-  assert.deepEqual(contents(await f.recall()), ["叫我王哥"]);
+  assert.equal(persisted.entries.length, 1);
+  assert.equal(persisted.proposals, undefined);
+  assert.deepEqual(contents(await f.recall()), ["Prefer pnpm everywhere."]);
 });
 
-test("a dismissed proposal is dropped without touching stored entries", async (t) => {
-  const f = await fixture(t);
-  await f.service.updateSettings({ enabled: true, aiWriteEnabled: true });
-  await f.service.execute({ action: "save", scope: "user", content: "叫我王哥" }, f.toolContext);
-  const id = (await f.service.state()).proposals[0].id;
-  const after = await f.service.rejectProposal({ id });
-  assert.deepEqual(after.proposals, []);
-  assert.equal(after.entries.length, 0);
-  await assert.rejects(f.service.rejectProposal({ id }), { code: "MEMORY_NOT_FOUND" });
-});
-
-test("the same pending proposal is not queued twice", async (t) => {
+test("repeating an assistant user-level save does not duplicate it", async (t) => {
   const f = await fixture(t);
   await f.service.updateSettings({ enabled: true, aiWriteEnabled: true });
   await f.service.execute({ action: "save", scope: "user", content: "叫我王哥" }, f.toolContext);
   const again = await f.service.execute({ action: "save", scope: "user", content: "叫我王哥" }, f.toolContext);
-  assert.equal(again.proposed, true);
-  assert.equal((await f.service.state()).proposals.length, 1);
+  assert.equal(again.memory.content, "叫我王哥");
+  assert.equal((await f.service.state()).entries.length, 1);
 });
 
-test("accepting a proposal supersedes an entry with the same label", async (t) => {
+test("an assistant user-level save supersedes an entry with the same label", async (t) => {
   const f = await fixture(t);
   const { context } = await f.service.state();
   await f.service.save({ context, scope: "user", title: "称呼", content: "叫我小王" });
   await f.service.updateSettings({ enabled: true, aiWriteEnabled: true });
   await f.service.execute({ action: "save", scope: "user", title: "称呼", content: "叫我王哥" }, f.toolContext);
-  const id = (await f.service.state()).proposals[0].id;
-  const after = await f.service.acceptProposal({ id });
-  const active = after.entries.filter((entry) => entry.validUntil === null);
+  const active = (await f.service.state()).entries.filter((entry) => entry.validUntil === null);
   assert.equal(active.length, 1);
   assert.equal(active[0].content, "叫我王哥");
+  assert.equal(active[0].source, "ai");
+});
+
+test("a file written before assistant writes took effect opens with them adopted", async (t) => {
+  const f = await fixture(t);
+  const legacy = {
+    schemaVersion: 3,
+    settings: DEFAULT_SETTINGS,
+    entries: [],
+    proposals: [{ id: "p1", title: "称呼", content: "叫我王哥", createdAt: "2026-10-30T00:00:00Z" }],
+  };
+  await writeFile(join(f.directory, "memory.v1.json"), JSON.stringify(legacy));
+  const state = await f.service.state();
+  assert.equal(state.entries.length, 1, "the pending proposal is no longer lost");
+  assert.equal(state.entries[0].content, "叫我王哥");
+  assert.equal(state.entries[0].source, "ai");
+
+  // The reduced shape is what gets written from now on.
+  await f.service.updateSettings({ enabled: true });
+  const persisted = JSON.parse(await readFile(join(f.directory, "memory.v1.json"), "utf8"));
+  assert.equal(persisted.proposals, undefined);
+  assert.equal(persisted.entries.length, 1);
+});
+
+test("an adopted proposal that does not fit still lets a later one through", async (t) => {
+  const f = await fixture(t);
+  // 3,900 of the user level's 4,000 characters are already taken, so the first
+  // pending proposal cannot fit and the second, smaller one can.
+  const entries = Array.from({ length: 8 }, (_, index) => ({
+    id: `kept-${index}`,
+    scope: "user",
+    owner: "local-user",
+    title: "",
+    content: "x".repeat(index === 7 ? 400 : 500),
+    revision: 1,
+    source: "manual",
+    createdAt: "2026-10-01T00:00:00Z",
+    updatedAt: "2026-10-01T00:00:00Z",
+    validUntil: null,
+    supersededBy: null,
+  }));
+  await writeFile(join(f.directory, "memory.v1.json"), JSON.stringify({
+    schemaVersion: 3,
+    settings: DEFAULT_SETTINGS,
+    entries,
+    proposals: [
+      { id: "big", title: "", content: "y".repeat(200), createdAt: "2026-10-02T00:00:00Z" },
+      { id: "small", title: "", content: "z".repeat(50), createdAt: "2026-10-02T00:00:00Z" },
+    ],
+  }));
+  const state = await f.service.state();
+  assert.equal(state.entries.length, 9, "the kept entries and the proposal that fits are listed");
+  assert.equal(state.entries.filter((entry) => entry.content === "z".repeat(50)).length, 1);
+  assert.equal(state.entries.filter((entry) => entry.content === "y".repeat(200)).length, 0);
+});
+
+test("a full level is compressed with a model before the write lands", async (t) => {
+  const requests = [];
+  const f = await fixture(t, {
+    compress: async (request) => {
+      requests.push(request);
+      return [{ title: "风格", content: "Use pnpm. Answer in Chinese. Keep code identifiers in English." }];
+    },
+  });
+  await f.service.updateSettings({ enabled: true });
+  const { context } = await f.service.state();
+  for (let index = 0; index < 8; index += 1) {
+    await f.service.save({ context, scope: "user", content: String(index).repeat(500) });
+  }
+  assert.equal((await f.service.state()).entries.length, 8);
+
+  const added = "Also run biome before commit.";
+  const saved = await f.service.save({ context, scope: "user", content: added });
+  assert.equal(saved.compressed, true, "the write reports the compression it needed");
+  const active = saved.entries.filter((entry) => entry.validUntil === null);
+  assert.equal(active.length, 2, "the compressed entry and the new one");
+  assert.equal(active.some((entry) => entry.content === added), true);
+  assert.equal(requests.length, 1, "one compression per write");
+  assert.equal(requests[0].scope, "user");
+  assert.equal(requests[0].maxEntries, 49, "one slot is kept for the incoming entry");
+  assert.equal(requests[0].budget, 4000 - added.length);
+  assert.equal(requests[0].entries.length, 8);
+
+  // The rows that were compacted are retired, not deleted, so history survives.
+  const disk = JSON.parse(await readFile(join(f.directory, "memory.v1.json"), "utf8"));
+  assert.equal(disk.entries.length, 10);
+  assert.equal(disk.entries.filter((entry) => entry.validUntil !== null).length, 8);
+  assert.deepEqual(contents(await f.recall()).sort(), [
+    "Use pnpm. Answer in Chinese. Keep code identifiers in English.",
+    added,
+  ].sort(), "the compressed entry and the new one are what recall returns");
+});
+
+test("a compression that frees no room leaves the refusal and the store alone", async (t) => {
+  const f = await fixture(t, {
+    // Still over the budget the service asked for, and a second failure mode in
+    // one place: a compactor that cannot help must not rewrite anything.
+    compress: async () => [{ title: "", content: "y".repeat(3990) }],
+  });
+  await f.service.updateSettings({ enabled: true });
+  const { context } = await f.service.state();
+  for (let index = 0; index < 8; index += 1) {
+    await f.service.save({ context, scope: "user", content: String(index).repeat(500) });
+  }
+  await rejectsCode(f.service.save({ context, scope: "user", content: "one more fact" }), "MEMORY_CAPACITY");
+  assert.equal((await f.service.state()).entries.length, 8, "nothing was retired or added");
+
+  const failing = await fixture(t, {
+    compress: async () => { throw new Error("provider unavailable"); },
+  });
+  await failing.service.updateSettings({ enabled: true });
+  const { context: failingContext } = await failing.service.state();
+  for (let index = 0; index < 8; index += 1) {
+    await failing.service.save({ context: failingContext, scope: "user", content: String(index).repeat(500) });
+  }
+  await rejectsCode(failing.service.save({ context: failingContext, scope: "user", content: "one more fact" }), "MEMORY_CAPACITY");
 });
 
 test("one folder is one project however the host spells its path", async (t) => {

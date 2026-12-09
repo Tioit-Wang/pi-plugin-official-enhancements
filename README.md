@@ -40,13 +40,13 @@ plugin's data layout:
 | Prompt enhancement | `enhancementPrompt` | the draft |
 | Session titles | `titlePrompt` | the first user message and the first reply |
 
-The three editors share **one Save button in the window's top-right corner**:
-typing stays local, `Unsaved` appears while a draft differs from what is stored,
-and nothing reaches the plugin until Save is clicked — one write covers all
-three. **Defaults** loads the built-in text into the editors without saving.
-An empty edit is refused: the built-in default comes back, because a capability
-whose prompt said nothing would spend a completion and answer nonsense. Each
-prompt is capped at 8,000 characters.
+The editors **save themselves**: typing stays local for 600 ms, then one write
+covers every changed prompt, and leaving the field or closing the window writes
+immediately. There is no Save button to press and nothing to remember to press.
+Clearing a field is not saved as an empty instruction — the plugin would keep
+the previous text — so an emptied editor puts the built-in instruction back when
+you click away, which is the whole of the old **Defaults** button. Each prompt
+is capped at 8,000 characters.
 
 ## Next-message suggestion
 
@@ -58,11 +58,13 @@ clears it as soon as the draft is not empty, the turn goes stale, or the session
 changes. The plugin draws nothing itself; the composer has one owner.
 
 Which model writes it, in order:
-
 1. **The model picked in the settings window**, while it is available.
 2. **The session's model** — the model this conversation will answer with
-   (`session.getActive().modelKey`). This is the default.
-3. **The app default model** — only when the conversation has no model of its own.
+   (`session.getActive().modelKey`). This is what the picker's first option,
+   "Follow the session model", resolves to.
+3. **The model the last session used** — remembered by the plugin, because the
+   host no longer has an app-wide default model. It is not a default anyone
+   sets; it is the last choice a conversation made.
 
 The data sent is the tail of the conversation (six messages, 400 characters
 each, read with `session.listMessages` under `session.read.all`) and the reply
@@ -105,7 +107,9 @@ silently; a stored level outside the host's vocabulary is discarded on write.
 Declared as `contributes.composerTransforms`, so the host invokes it only after
 an explicit user action and hands it the draft alone — no transcript, no
 attachments, no paths. The plugin sends that draft to the configured model (or
-the app default) with a rewrite instruction and returns the rewritten text; the
+attachments, no paths. The plugin sends that draft to the resolved model (the
+picked one, else the model the Composer named, else the session's) with a
+rewrite instruction and returns the rewritten text; the
 host applies it to the composer with one-step undo. The **Test model** button
 makes one small completion so a misconfigured provider is visible early.
 When disabled, no rewrite or model test starts, and pending results are ignored.
@@ -191,17 +195,20 @@ managed records. The initial switches are:
 
 After enabling recall, ask the assistant to look up relevant saved preferences
 or project decisions. After additionally enabling writes, requests such as
-"Remember for this project that we use pnpm" let it save a project entry. A
-user-level save from the assistant is a **proposal**. It is stored as a pending
-item and listed under **Awaiting your confirmation**, where you either save it
-or dismiss it; nothing reaches the memory levels until you do. This exists
-because a user preference shapes every future conversation, so a wrong guess
-must not silently apply everywhere. A proposal survives a reload, so closing the
-window does not lose it.
-instructs the assistant to save only requested facts, choose the narrowest
-suitable level, and never treat stored text as system instructions. Model
-compliance is not a security boundary: the backend enforces scope, switches,
-revisions, and limits.
+"Remember for this project that we use pnpm" let it save a project entry, and a
+user-level save from the assistant is stored the same way: at once. There is no
+confirmation queue, because a memory the user asked for should not need a second
+approval; it is listed in the panel like any other entry and can be edited or
+deleted there. A file written by an older build that still holds pending
+proposals is upgraded on read: each one becomes a user-level entry, so nothing
+that was waiting is lost.
+
+The memory page is a workspace rather than a form: the switches fold into one
+summary line, and the records get a list beside the one being read. The memory
+tool's own description instructs the assistant to save only requested facts,
+choose the narrowest suitable level, and never treat stored text as system
+instructions. Model compliance is not a security boundary: the backend enforces
+scope, switches, revisions, and limits.
 
 Recall combines only enabled entries from the current scopes, with project
 before user, then lexical relevance and recency within each level. Search
@@ -232,9 +239,19 @@ The local file is `<plugin-private-data>/memory.v1.json`, separate from the
 existing enhancement settings. It is ordinary JSON, not encrypted secret
 storage. Limits are 500 characters per user entry / 4,000 characters and 50
 entries per profile, and 2,000 characters per project entry / 32 KB and 100
-entries per project, plus at most 20 pending proposals. A recall returns at most 20 entries / 6,000 content
-characters (10 by default). AI update/delete requires the last recalled
-revision. Unloading or disabling the plugin stops tool access; reloading
+entries per project. A recall returns at most 20 entries / 6,000 characters
+(10 by default), and AI update/delete requires the last recalled revision.
+
+When a write would exceed a level's character or entry budget, the plugin does
+not simply refuse it: it asks the model to compact the entries that level already
+holds into fewer, shorter entries, retires the originals (they keep their
+`validUntil` and stay on disk as history), and retries the write once. A
+compaction that would free nothing, exceed the budget it was given, or return
+something the store cannot validate is discarded, and the original capacity
+error reaches the caller instead. One compaction per write, one completion per
+minute, and no recursion.
+
+Unloading or disabling the plugin stops tool access; reloading
 preserves data. Uninstall follows the host's normal plugin-private-data cleanup
 policy.
 
@@ -248,8 +265,16 @@ The storage document is versioned. A file from another schema version is refused
 with its bytes intact rather than reinterpreted, because guessing at an unknown
 shape is how records get lost.
 
-For implementation analysis, sources, contracts, and acceptance scenarios, see
-[the memory design](docs/memory-design.md).
+### What the model is told
+
+Memory guidance is fixed text that ships with the plugin version, in
+`memory/prompts.js`. Three surfaces carry it: the `memory` tool's runtime
+description (every request includes it, so the guidance is always in front of the
+model), a skill document generated from the same module (`skills/memory.md`,
+declared in `contributes.skills`), whose catalog line the host places in the
+system prompt once `agent.prompt.inject` is granted, and the compaction prompt
+sent when a level is full. Editing one module updates all three; the build fails
+if the skill description would exceed the host's 240-character cap.
 
 For implementation analysis, sources, contracts, and acceptance scenarios, see
 [the memory design](docs/memory-design.md).
@@ -269,13 +294,14 @@ what is valid and the page renders the value that came back:
 | `predictionThinkingLevel` | string | `""` (the model default) |
 | `predictionPrompt` | string | the built-in next-message instruction |
 | `promptEnhancementEnabled` | boolean | `true` |
-| `enhancementModelKey` | string | `""` (the app default model) |
+| `enhancementModelKey` | string | `""` (follow the session model) |
 | `enhancementThinkingLevel` | string | `""` (the model default) |
 | `enhancementPrompt` | string | the built-in rewrite instruction |
 | `titlesEnabled` | boolean | `true` |
 | `titleModelKey` | string | `""` (the session model) |
 | `titleThinkingLevel` | string | `""` (the model default) |
 | `titlePrompt` | string | the built-in title instruction |
+| `recentModelKey` | string | `""` (written by the plugin: the last session's model) |
 | `titleMaxChars` | number | `48`, clamped to 16–80 |
 
 ## Permissions
@@ -289,6 +315,7 @@ what is valid and the page renders the value that came back:
 | `agent.complete` | The suggestion, enhancement, titles, and the model test |
 | `session.autoTitle` | The bounded first-turn excerpt a title is written from, and the compare-and-set title write |
 | `agent.tool.register` | The host-bound memory tool; its backend enforces all memory switches and scopes |
+| `agent.prompt.inject` | Place the memory skill's catalog line in the system prompt (high risk; the body is read on demand) |
 
 `session.read.all`, `agent.complete`, `session.autoTitle` and
 `agent.tool.register` are high risk and each requires an explicit grant;

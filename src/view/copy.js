@@ -4,7 +4,7 @@ export function panelLocale(locale) {
 
 const en = {
   title: "Official Enhancements",
-  intro: "Switches apply immediately. Use Save for changes to instruction prompts.",
+  intro: "Everything here is saved as you change it: switches at once, instructions a moment after you stop typing.",
   on: "On",
   off: "Off",
   switchLabel: (title, state) => `${title}: ${state}`,
@@ -13,23 +13,24 @@ const en = {
   noModels: "No model is enabled yet; add one in Settings.",
   thinking: "Thinking level",
   noReasoning: "The selected model does not support reasoning.",
-  modelDefault: "Model default",
+  thinkingDefault: "Model's own default",
   levels: { off: "Off", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Maximum" },
   loadError: (detail) => `Could not load settings: ${detail}`,
   retry: "Retry",
   loading: "Loading…",
   staleTitle: "The running plugin is older than this window.",
   staleHint: "Load the updated plugin folder again from Plugins and approve its permissions if prompted. Settings are read-only until then.",
-  defaults: "Defaults",
-  defaultsHint: "Load the built-in prompts into the editors",
-  save: "Save",
+  followSession: (name) => (name ? `Follow the session model (${name})` : "Follow the session model"),
+  modelChainHint: (session, recent) => session
+    ? "Uses the model this conversation answers with, so switching the conversation's model switches this too."
+    : recent
+      ? `No conversation is open, so the model the last session used (${recent}) answers.`
+      : "No conversation is open yet; the first model a session selects will answer.",
+  promptBlankHint: "Left blank, the built-in instruction comes back when you click away.",
   saving: "Saving…",
-  saveHint: "Save changes to instruction prompts",
   suggestion: "Next-message suggestion",
   suggestionDescription: "After an assistant turn, suggest a likely next message. Use Tab to accept or Esc to dismiss.",
-  sessionModel: (name) => `Session model (${name})`,
-  appModel: "App default model",
-  suggestionHint: (n) => `Uses the session model unless a selected model is available. Up to ${n} suggestions per minute.`,
+  suggestionHint: (n) => `At most ${n} suggestions per minute, written from the end of the conversation.`,
   suggestionUnsupported: "This version of PI-Desktop does not support Composer suggestions.",
   suggestionFailure: (detail) => `The host refused the last suggestion or conversation read (${detail}). If this is a permission error, reload the plugin folder to confirm access.`,
   suggestionPromptHint: "Sent as the system instruction. The conversation tail is sent as the message.",
@@ -54,8 +55,7 @@ const en = {
   navMemory: "Memory",
   navAbout: "About",
   statusOn: (n, total) => `${n} of ${total} on`,
-  pendingChanges: (n) => `${n} prompt ${n === 1 ? "change" : "changes"} pending`,
-  autoSave: "Switches are saved as you change them.",
+  autoSave: "Saved as you change it — there is nothing to submit.",
   pageCapabilitiesCaption: "Suggestion, enhancement, and titles each have their own switch and model.",
   pageMemoryCaption: "Preferences and facts kept at user or project level.",
 
@@ -73,7 +73,7 @@ const en = {
   aboutStorage: "Local storage",
   aboutStorageText: "Settings live in this plugin's own data folder. Memory entries stay on this machine and are only sent when the assistant recalls them into a conversation.",
   aboutSends: "What leaves this machine",
-  aboutSendsText: "Suggestion uses the tail of the conversation; enhancement uses the draft alone; titles use the first user message and the first reply. Nothing else is sent, and each capability stops sending as soon as its switch is off.",
+  aboutSendsText: "Suggestion uses the tail of the conversation; enhancement uses the draft alone; titles use the first user message and the first reply. When a memory level is full, one completion compacts the entries that are already there so the new one fits. Nothing else is sent, and each capability stops sending as soon as its switch is off.",
   aboutPermissions: "Permissions",
   permissionComplete: "Answer with the selected model",
   permissionComposer: "Add the Enhance prompt action to the Composer",
@@ -81,11 +81,12 @@ const en = {
   permissionSession: "Read the live session: its model and, for suggestions, its latest messages",
   permissionTitle: "Read a bounded first-turn excerpt and set the session title",
   permissionTool: "Register the memory tool the assistant can call",
+  permissionPrompt: "Add the fixed memory guidance to the agent's instructions",
 };
 
 const zh = {
   title: "官方增强功能",
-  intro: "开关即时生效。指令提示词的修改需点击「保存」。",
+  intro: "此页所有改动都会自动保存：开关立即生效，指令提示词在停止输入后稍候保存。",
   on: "开启",
   off: "关闭",
   switchLabel: (title, state) => `${title}：${state}`,
@@ -94,23 +95,24 @@ const zh = {
   noModels: "尚未启用模型，请先在设置中添加。",
   thinking: "推理强度",
   noReasoning: "所选模型不支持推理。",
-  modelDefault: "模型默认",
+  thinkingDefault: "模型自身默认",
   levels: { off: "关闭", minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高" },
   loadError: (detail) => `无法加载设置：${detail}`,
   retry: "重试",
   loading: "正在加载…",
   staleTitle: "正在运行的插件版本早于此窗口。",
   staleHint: "请在插件页重新加载更新后的插件目录，并在需要时授权。在此之前，设置为只读。",
-  defaults: "恢复默认",
-  defaultsHint: "将内置提示词加载到编辑框",
-  save: "保存",
+  followSession: (name) => (name ? `跟随会话模型（${name}）` : "跟随会话模型"),
+  modelChainHint: (session, recent) => session
+    ? "使用当前会话正在回答的模型；切换会话的模型，这里也随之切换。"
+    : recent
+      ? `当前没有打开的会话，因此使用最近一次会话选用的模型（${recent}）。`
+      : "当前没有打开的会话；此后首个会话选用的模型将用于这里。",
+  promptBlankHint: "留空时，离开输入框后会恢复内置指令。",
   saving: "正在保存…",
-  saveHint: "保存指令提示词的修改",
   suggestion: "下一条消息建议",
   suggestionDescription: "助手完成一轮回复后，提供一条可能的后续消息。按 Tab 接受，按 Esc 关闭。",
-  sessionModel: (name) => `会话模型（${name}）`,
-  appModel: "应用默认模型",
-  suggestionHint: (n) => `未指定可用模型时使用会话模型。每分钟最多生成 ${n} 条建议。`,
+  suggestionHint: (n) => `根据对话尾部生成。每分钟最多 ${n} 条。`,
   suggestionUnsupported: "此版本的 PI-Desktop 不支持输入框建议。",
   suggestionFailure: (detail) => `宿主拒绝了上次建议或对话读取（${detail}）。如果是权限问题，请重新加载插件目录并确认授权。`,
   suggestionPromptHint: "作为系统指令发送。近期对话作为消息发送。",
@@ -137,8 +139,7 @@ const zh = {
   navMemory: "记忆",
   navAbout: "关于",
   statusOn: (n, total) => `${total} 项中已开启 ${n} 项`,
-  pendingChanges: (n) => `${n} 处提示词未保存`,
-  autoSave: "开关会在修改后立即保存。",
+  autoSave: "改动会自动保存，无需提交。",
 
   /* Capability pages */
   modelSection: "模型",
@@ -154,7 +155,7 @@ const zh = {
   aboutStorage: "本地存储",
   aboutStorageText: "设置保存在本插件自己的数据目录中。记忆条目只存在这台机器上，只有在助手把它召回进对话时才会送出。",
   aboutSends: "离开本机的内容",
-  aboutSendsText: "消息建议使用对话尾部；提示词增强只使用草稿；自动标题使用首条用户消息和首条回复。除此之外不会发送任何内容，关闭开关后立即停止发送。",
+  aboutSendsText: "消息建议使用对话尾部；提示词增强只使用草稿；自动标题使用首条用户消息和首条回复。记忆级别已满时，会用一次补全把已有条目压缩，以便写入新的一条。除此之外不会发送任何内容，关闭开关后立即停止发送。",
   aboutPermissions: "权限",
   permissionComplete: "用所选模型完成请求",
   permissionComposer: "在输入框中加入「增强提示词」操作",
@@ -162,6 +163,7 @@ const zh = {
   permissionSession: "读取当前会话：其模型，以及建议所需的近期消息",
   permissionTitle: "读取有限的首轮内容并设置会话标题",
   permissionTool: "注册助手可调用的记忆工具",
+  permissionPrompt: "把固定的记忆使用说明补充到 Agent 指令中",
 };
 
 export function panelCopy(locale) {

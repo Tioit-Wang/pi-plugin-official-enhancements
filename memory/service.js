@@ -3,7 +3,7 @@
 const { randomUUID } = require("node:crypto");
 const { createStore } = require("./store.js");
 const {
-  SCOPES, LIMITS, fail, fields, settingsPatch, limitsFor, contentText, scopeOwner,
+  SCOPES, fail, fields, settingsPatch, limitsFor, contentText, scopeOwner,
   visibleEntries, publicEntry, sameContext, isActive, recall, normalizeProjectPath, projectOwner,
 } = require("./model.js");
 
@@ -18,11 +18,15 @@ function titleText(value) {
     fail("INVALID_INPUT", "Memory title must be at most 200 characters without null bytes.");
   }
   return value.trim();
-  return value.trim();
 }
 
-const PROPOSAL_NOTE = "User memory can only be written by the user. This proposal is now waiting in Enhancements settings and was not saved.";
-function createMemoryService(api) {
+/**
+ * @param api host API surface (`plugin`, `session`, `workspace`).
+ * @param options.compress optional model-backed compactor: given a level's
+ *   active entries and a character budget, return smaller replacements. Without
+ *   it a full level refuses the write, which is what the unit tests exercise.
+ */
+function createMemoryService(api, options = {}) {
   const store = createStore(() => api.plugin.getDataPath());
   let tail = Promise.resolve();
   let disposed = false;
@@ -75,7 +79,6 @@ function createMemoryService(api) {
       settings: { ...data.settings },
       context: { ...bound },
       entries: visibleEntries(data.entries, bound).filter(isActive).map(publicEntry),
-      proposals: data.proposals.map(({ id, title, content, createdAt }) => ({ id, title, content, createdAt })),
       limits: {
         user: limitsFor("user"),
         project: limitsFor("project"),
@@ -164,6 +167,93 @@ function createMemoryService(api) {
     return publicEntry(entry);
   }
 
+  /**
+   * Rewrite one level smaller with a model, in place.
+   *
+   * Called only when a write finds no room. The replacements are validated
+   * against the same rules as any other entry, the level's old rows are retired
+   * rather than deleted (so the history and `validUntil` trail survive), and the
+   * result is refused unless it actually frees space — a compactor that returns
+   * the same text, or more of it, leaves the original `MEMORY_CAPACITY` error to
+   * reach the caller instead of silently rewriting the store.
+   */
+  async function compressLevel(data, scope, owner, incomingChars, signal) {
+    if (typeof options.compress !== "function") return false;
+    const limit = limitsFor(scope);
+    const active = data.entries.filter((entry) => entry.scope === scope
+      && entry.owner === owner && isActive(entry));
+    if (active.length < 2) return false;
+    const budget = limit.totalChars - incomingChars;
+    const maxEntries = limit.entries - 1;
+    if (budget < 200 || maxEntries < 1) return false;
+    check(signal);
+    let rewritten;
+    try {
+      rewritten = await options.compress({
+        scope,
+        budget,
+        maxEntries,
+        entries: active.map((entry) => ({ title: entry.title ?? "", content: entry.content })),
+        signal,
+      });
+    } catch {
+      return false;
+    }
+    check(signal);
+    if (!Array.isArray(rewritten) || rewritten.length === 0) return false;
+
+    const accepted = [];
+    let total = 0;
+    for (const item of rewritten) {
+      if (!item || typeof item.content !== "string") return false;
+      let content;
+      let title;
+      try {
+        content = contentText(item.content, scope);
+        title = titleText(item.title);
+      } catch {
+        return false;
+      }
+      if (accepted.length >= maxEntries || total + content.length > budget) return false;
+      accepted.push({ title, content });
+      total += content.length;
+    }
+    const before = active.reduce((sum, entry) => sum + entry.content.length, 0);
+    if (accepted.length === active.length && total >= before) return false;
+
+    const now = new Date().toISOString();
+    for (const entry of active) supersede(entry, null, now);
+    for (const item of accepted) {
+      data.entries.push({
+        id: randomUUID(), scope, owner, title: item.title, content: item.content,
+        revision: 1, source: "ai", createdAt: now, updatedAt: now,
+        validUntil: null, supersededBy: null,
+      });
+    }
+    return true;
+  }
+
+  /**
+   * One write, with a single compression retry when the level is full.
+   *
+   * The retry is deliberately not recursive: a second capacity failure after a
+   * successful compression is reported as it is, so a model that keeps answering
+   * "still too big" cannot loop and cannot spend a completion per attempt.
+   */
+  async function writeWithCompression(data, args, bound, source, remove, signal) {
+    try {
+      return { memory: change(data, args, bound, source, remove), compressed: false };
+    } catch (error) {
+      const compressible = error?.code === "MEMORY_CAPACITY"
+        && !remove && args.id === undefined && SCOPES.includes(args.scope);
+      if (!compressible) throw error;
+      const owner = scopeOwner(args.scope, bound);
+      const incoming = String(args.content ?? "").trim().length;
+      if (!await compressLevel(data, args.scope, owner, incoming, signal)) throw error;
+      return { memory: change(data, args, bound, source, remove), compressed: true };
+    }
+  }
+
   async function manual(args, remove) {
     fields(args, remove
       ? ["context", "scope", "id", "expectedRevision"]
@@ -173,68 +263,11 @@ function createMemoryService(api) {
       fail("CONTEXT_CHANGED", "The selected session or project changed. Refresh memories before retrying.");
     }
     const data = await store.read();
-    change(data, args, bound, "manual", remove);
+    const written = await writeWithCompression(data, args, bound, "manual", remove);
     await store.write(data, () => guard(bound));
-    return snapshot(data, bound);
+    return { ...snapshot(data, bound), compressed: written.compressed };
   }
 
-  /**
-   * User-level memories shape every future conversation, so the assistant may
-   * only propose them. The proposal returns to the caller and the user writes it
-   * through the panel, which keeps a bad guess from leaking everywhere.
-   */
-  function propose(data, args, bound) {
-    const owner = scopeOwner("user", bound);
-    const content = contentText(args.content, "user");
-    const title = titleText(args.title);
-    const duplicate = data.entries.some((entry) => entry.scope === "user" && entry.owner === owner
-      && isActive(entry) && entry.content === content);
-    if (duplicate) return { ok: true, duplicate: true };
-    const pending = data.proposals.find((item) => item.content === content);
-    if (pending) return { ok: true, proposed: true, proposal: { ...pending }, note: PROPOSAL_NOTE };
-    if (data.proposals.length >= LIMITS.proposals) {
-      fail("CAPACITY", "Too many unconfirmed proposals. Confirm or dismiss them in settings first.");
-    }
-    const proposal = { id: randomUUID(), title, content, createdAt: new Date().toISOString() };
-    data.proposals.push(proposal);
-    return { ok: true, proposed: true, proposal: { ...proposal }, note: PROPOSAL_NOTE };
-  }
-
-  /**
-   * Turn a pending proposal into a user-level entry. The user is the author, so
-   * the entry is written directly here rather than through `change`, which would
-   * demand a project context the panel may not have.
-   */
-  function acceptProposal(data, args, now) {
-    const index = data.proposals.findIndex((item) => item.id === args.id);
-    if (index < 0) fail("NOT_FOUND", "That proposal is no longer pending.");
-    const proposal = data.proposals[index];
-    const content = contentText(proposal.content, "user");
-    const identical = data.entries.find((entry) => entry.scope === "user" && entry.owner === "local-user"
-      && isActive(entry) && entry.content === content);
-    if (identical) {
-      data.proposals.splice(index, 1);
-      return { ok: true, entry: publicEntry(identical), duplicate: true };
-    }
-    const owned = data.entries.filter((entry) => entry.scope === "user" && entry.owner === "local-user" && isActive(entry));
-    const limits = limitsFor("user");
-    const totalChars = owned.reduce((sum, entry) => sum + entry.content.length, 0);
-    if (owned.length >= limits.entries || totalChars + content.length > limits.totalChars) {
-      fail("CAPACITY", `User memory is full (${limits.entries} entries / ${limits.totalChars} characters).`);
-    }
-    const key = normalizeKey(proposal.title);
-    const entry = {
-      id: randomUUID(), scope: "user", owner: "local-user", title: proposal.title, content,
-      revision: 1, source: "manual", createdAt: now, updatedAt: now,
-      validUntil: null, supersededBy: null,
-    };
-    if (key) {
-      for (const stale of owned.filter((item) => normalizeKey(item.title) === key)) supersede(stale, entry.id, now);
-    }
-    data.entries.push(entry);
-    data.proposals.splice(index, 1);
-    return { ok: true, entry: publicEntry(entry) };
-  }
 
   return {
     state: () => serial(async () => {
@@ -248,27 +281,6 @@ function createMemoryService(api) {
       const bound = await context();
       const data = await store.read();
       data.settings = { ...data.settings, ...partial };
-      await store.write(data, () => guard(bound));
-      return snapshot(data, bound);
-    }),
-    acceptProposal: (args) => serial(async () => {
-      fields(args, ["id", "context"]);
-      const bound = await context();
-      if (args.context !== undefined && !sameContext(args.context, bound)) {
-        fail("CONTEXT_CHANGED", "The selected project changed. Refresh memories before retrying.");
-      }
-      const data = await store.read();
-      acceptProposal(data, args, new Date().toISOString());
-      await store.write(data, () => guard(bound));
-      return snapshot(data, bound);
-    }),
-    rejectProposal: (args) => serial(async () => {
-      fields(args, ["id"]);
-      const bound = await context();
-      const data = await store.read();
-      const index = data.proposals.findIndex((item) => item.id === args.id);
-      if (index < 0) fail("NOT_FOUND", "That proposal is no longer pending.");
-      data.proposals.splice(index, 1);
       await store.write(data, () => guard(bound));
       return snapshot(data, bound);
     }),
@@ -297,16 +309,12 @@ function createMemoryService(api) {
       }
       scopeOwner(args.scope, bound);
       if (!data.settings[`${args.scope}Enabled`]) fail("SCOPE_DISABLED", "This memory level is disabled.");
-      // A user-level write from the assistant is a proposal: it is stored so the
-      // user can confirm it, but it never becomes an entry on its own.
-      if (args.scope === "user" && args.action === "save") {
-        const proposed = propose(data, args, bound);
-        if (proposed.proposed && !proposed.duplicate) await store.write(data, () => guard(bound, ctx));
-        return proposed;
-      }
-      const result = change(data, args, bound, "ai", args.action === "delete");
+      // User memory is written by the assistant like any other level: the entry
+      // is in force as soon as it is stored, and the panel lists it for editing
+      // or removal. Nothing is left waiting for a confirmation.
+      const written = await writeWithCompression(data, args, bound, "ai", args.action === "delete", ctx?.signal);
       await store.write(data, () => guard(bound, ctx));
-      return { ok: true, memory: result };
+      return { ok: true, memory: written.memory, ...(written.compressed ? { compressed: true } : {}) };
     }, ctx?.signal),
     dispose: () => { disposed = true; return tail; },
   };

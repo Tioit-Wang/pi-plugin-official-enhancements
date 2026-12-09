@@ -96,18 +96,16 @@ always-present core memory blocks.
 - Disabled memory remains editable in the manager. Switching off stops future
   tool reads/writes; it cannot retract text already returned into a transcript.
 - AI writes are denied in Plan/Goal. Only `recall` is declared plan-safe.
-- A user-level `save` from the assistant returns a proposal instead of mutating.
-  Only the panel writes user memory, because a user preference shapes every
-- A user-level `save` from the assistant is a proposal, never a mutation. The
-  proposal is stored in the document's `proposals` list and appears under
-  **Awaiting your confirmation** in the panel, so it survives a reload instead of
-  vanishing with the tool result that carried it. The user saves or dismisses it;
-  accepting writes a normal `source: manual` entry and supersedes a same-label
-  entry. This exists because a user preference shapes every future conversation.
-  Project writes from the assistant are direct and marked `source: ai`.
-- At most 20 proposals are held. Repeating the same content returns the pending
-  proposal instead of queueing a second copy. Accepting a proposal that already
-  matches an active entry discards the proposal rather than duplicating it.
+- A `save` from the assistant is a mutation at either level: the entry is
+  stored, marked `source: ai`, recalled from then on, and listed in the panel for
+  editing or removal. Nothing waits for a confirmation — a memory the user asked
+  for should not need a second approval. Repeated identical content is
+  idempotent, and a same-label save supersedes the previous entry instead of
+  deleting it.
+- A file written by a build that still kept a `proposals` list is upgraded on
+  read: each pending item becomes a user-level `source: ai` entry, within the
+  user level's budget, and the reduced document is what the next write persists.
+  No data that was waiting for a confirmation is lost.
 
 `memory.v1.json` is ordinary private JSON, not a secret store. Its schema is:
 
@@ -116,7 +114,6 @@ schemaVersion: 3
 settings: five boolean switches
 entries: [{id, scope, owner, title, content, revision, source,
             createdAt, updatedAt, validUntil, supersededBy}]
-proposals: [{id, title, content, createdAt}]
 ```
 
 `createdAt`/`updatedAt` record when we wrote the entry; `validUntil` records
@@ -162,11 +159,51 @@ entry: 500 UTF-16 code units and 50 entries / 4,000 characters for the profile,
 2,000 code units and 100 entries / 32 KB per project. A recall returns 512 query
 characters maximum, 20 entries and 6,000 content characters (default 10).
 `truncated` reports omitted matching records; JSON metadata is additional to the
-content budget. Exceeding a level's capacity is an explicit `MEMORY_CAPACITY`
-error rather than silent truncation. No memory text is promoted to a system
-role, evaluated, or rendered as HTML. Tool guidance explains that current user
-instructions override stored facts. Model selection and writing quality remain
-model dependent.
+content budget. A write that would exceed a level's capacity is compacted first
+(see below) and only refused with an explicit `MEMORY_CAPACITY` error when the
+compaction cannot help; nothing is ever silently truncated. No memory text is
+promoted to a system role, evaluated, or rendered as HTML. Tool guidance explains
+that current user instructions override stored facts. Model selection and writing
+quality remain model dependent.
+
+### Compaction when a level is full
+
+Capacity is a budget, not a wall. When `change()` would refuse a create with
+`MEMORY_CAPACITY`, `writeWithCompression` asks the injected compactor — a
+`pi.agent.complete` call made by `main.js` — to rewrite that level smaller:
+
+- the request carries the level's active entries, the remaining character budget
+  (`limit.totalChars - incoming`), and `maxEntries - 1`, one slot reserved for the
+  write that triggered it;
+- the answer must be a JSON list of `{title, content}`; every item is validated
+  with the same `contentText`/`titleText` rules as a normal entry, must fit the
+  budget and the entry cap, and the result is refused unless it actually frees
+  room;
+- the level's previous rows are retired (`validUntil` set, rows kept on disk), and
+  the replacements are inserted as `source: ai`;
+- the original write is then retried exactly once. A compaction that fails, is
+  empty, is oversized, or is unusable leaves the store untouched and re-throws the
+  original capacity error.
+
+Compaction costs one completion, so it is limited to one attempt per rolling
+minute and never recurses: a second capacity failure is reported, not re-compacted.
+Both levels and both writers (the panel and the assistant) take the same path.
+
+### What the model is told
+
+The fixed guidance lives in `memory/prompts.js` and ships with the plugin
+version, so it changes only when the behaviour changes. Three surfaces read it:
+
+| Surface | Reaches | When |
+|---|---|---|
+| the `memory` tool's runtime description | every provider request (tool block) | always, no extra grant |
+| `skills/memory.md` (generated by `build.mjs`) | the system prompt's skill catalog, body on demand | when `agent.prompt.inject` is granted |
+| `MEMORY_COMPRESSION_PROMPT` | the compaction request | only when a level is full |
+
+The tool description is what guarantees the guidance is present; a plugin cannot
+append arbitrary text to the system prompt otherwise (the host offers only the
+skill catalog, which is `agent.prompt.inject`, or an agent extension, which the
+host restricts to local and development plugins).
 
 Moving a project folder, or opening one folder through a path spelling that
 normalization cannot collapse (a symlink, a different drive mapping), produces a
@@ -177,7 +214,9 @@ there is no TTL or automatic deletion hook.
 
 The document carries `schemaVersion: 3`. This build reads and writes exactly
 that shape and nothing else: a document from any other version is refused with
-`MEMORY_STORAGE_INVALID` and left byte-identical on disk.
+`MEMORY_STORAGE_INVALID` and left byte-identical on disk. The one tolerated
+addition is a legacy `proposals` array, which is upgraded on read (each pending
+item becomes a user-level `source: ai` entry) and never written again.
 
 That refusal is the whole contract, and it is deliberate. Silently reshaping a
 document whose fields are not known is how records disappear; a visible error
@@ -213,8 +252,8 @@ Representative scenarios:
    `MEMORY_NO_PROJECT` and never inherits an unrelated visible workspace.
 3. Save twice with the same label: recall and the panel show only the new body,
    while the file keeps the retired row with `validUntil` and `supersededBy`.
-4. Ask the assistant to save at user level with AI writes on: it returns a
-   proposal and the store is unchanged until the user accepts it in settings.
+4. Ask the assistant to save with AI writes on: the entry appears in the panel
+   immediately, at either level, and is recalled from the next turn.
 5. Disable any level, recall, or writes, then repeat tool calls. Disabled data
    is excluded/refused while manual management continues to work.
 6. Save concurrently, edit with a stale revision, supply guessed foreign IDs,

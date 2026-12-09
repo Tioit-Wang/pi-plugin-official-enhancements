@@ -92,7 +92,7 @@ export function Segmented({ label, value, options, disabled, onChange }) {
           type="button"
           className="oe-segment-item"
           aria-pressed={option.value === value}
-          disabled={disabled}
+          disabled={disabled || option.disabled === true}
           onClick={() => onChange(option.value)}
         >
           {option.label}

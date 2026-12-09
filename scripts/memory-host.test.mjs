@@ -17,17 +17,23 @@ test("panel management and the declared agent tool share durable memory through 
   const commands = new Map();
   const storedSettings = { predictionsEnabled: false, titlesEnabled: false };
   let completions = 0;
+  let modelList = [];
+  const prompts = require("../memory/prompts.js");
   globalThis.pi = {
     plugin: { getDataPath: async () => directory, getSettings: async () => ({ ...storedSettings }), setSettings: async (partial) => Object.assign(storedSettings, partial) },
     session: { getActive: async () => ({ sessionId: "session-1", projectPath: "/repo" }) },
     workspace: { get: async () => ({ projectId: "project-1", path: "/repo", name: "Repository" }) },
-    models: { list: async () => [] },
+    models: { list: async () => modelList },
     commands: { register: async (command) => commands.set(command.id, command), unregister: async (id) => commands.delete(id) },
     events: { on: (name, handler) => events.set(name, handler), off: (name) => events.delete(name) },
     agent: {
       registerTool: async (tool) => tools.set(tool.name, tool),
       unregisterTool: async (name) => tools.delete(name),
-      complete: async () => { completions++; throw new Error("No model calls are allowed in this test"); },
+      complete: async (input) => {
+        completions++;
+        assert.equal(input.system, prompts.MEMORY_COMPRESSION_PROMPT, "only the compression prompt reaches a model here");
+        return { text: JSON.stringify({ memories: [{ title: "汇总", content: "z".repeat(300) }] }) };
+      },
     },
   };
   delete require.cache[require.resolve("../main.js")];
@@ -42,9 +48,19 @@ test("panel management and the declared agent tool share durable memory through 
   await plugin.onLoad();
   const tool = tools.get("memory");
   const { execute, ...descriptor } = tool;
-  assert.deepEqual(descriptor, manifest.contributes.agentTools.find((entry) => entry.name === "memory"));
+  const declared = manifest.contributes.agentTools.find((entry) => entry.name === "memory");
+  assert.equal(descriptor.name, declared.name);
+  assert.deepEqual(descriptor.schema, declared.schema);
+  assert.deepEqual(descriptor.planSafeActions, declared.planSafeActions);
+  assert.equal(
+    descriptor.description,
+    prompts.MEMORY_GUIDANCE,
+    "the registered description is the shipped guidance, not the install-time summary",
+  );
+  assert.match(descriptor.description, /Recall before you act/, "the guidance says when to recall");
   assert.ok(manifest.permissions.includes("agent.tool.register"));
-  assert.deepEqual(descriptor.planSafeActions, ["recall"]);
+  assert.ok(manifest.permissions.includes("agent.prompt.inject"), "the skill catalog needs its grant");
+  assert.deepEqual(manifest.contributes.skills, ["skills/memory.md"]);
   const ctx = { sessionId: "session-1", mode: "agent" };
   const initial = await plugin.onPanelInvoke("memory.state");
   assert.equal(initial.ok, true);
@@ -58,24 +74,48 @@ test("panel management and the declared agent tool share durable memory through 
   state = await plugin.onPanelInvoke("memory.settings", { partial: { enabled: true, aiWriteEnabled: true } });
   assert.equal(state.toolAvailable, true);
   assert.equal((await execute({ action: "recall", query: "pnpm" }, ctx)).memories[0].content, "Use pnpm.");
-  // An assistant write at user level is a proposal, never a mutation.
-  const proposal = await execute({ action: "save", scope: "user", content: "Prefer short answers." }, ctx);
-  assert.equal(proposal.proposed, true);
-  assert.equal(proposal.proposal.content, "Prefer short answers.");
+  // An assistant write at user level lands in the panel's list immediately.
+  const written = await execute({ action: "save", scope: "user", content: "Prefer short answers." }, ctx);
+  assert.equal(written.memory.scope, "user");
+  assert.equal(written.memory.content, "Prefer short answers.");
   state = await plugin.onPanelInvoke("memory.state");
-  assert.equal(state.entries.some((entry) => entry.scope === "user"), false);
-
-  // The panel writes user memory directly, because the user is the author.
-  state = await plugin.onPanelInvoke("memory.save", { context: state.context, scope: "user", content: "Prefer short answers." });
   const added = state.entries.find((entry) => entry.scope === "user");
-  assert.equal(added.source, "manual");
+  assert.equal(added.source, "ai");
+  assert.equal(state.entries.some((entry) => entry.scope === "user" && entry.content === "Prefer short answers."), true);
+
+  // The panel edits the same record, which is where source changes to "manual".
   state = await plugin.onPanelInvoke("memory.save", { context: state.context, scope: "user", id: added.id, expectedRevision: added.revision, content: "Explain concisely." });
   assert.equal(state.entries.find((entry) => entry.id === added.id).revision, 2);
+  assert.equal(state.entries.find((entry) => entry.id === added.id).source, "manual");
   const stale = await plugin.onPanelInvoke("memory.delete", { context: state.context, scope: "user", id: added.id, expectedRevision: 1 });
   assert.equal(stale.code, "MEMORY_CONFLICT");
   const removed = await plugin.onPanelInvoke("memory.delete", { context: state.context, scope: "user", id: added.id, expectedRevision: 2 });
   assert.equal(removed.toolAvailable, true);
   assert.equal(removed.entries.length, 1);
+
+  // A full level is compacted by the model, and the write that needed the room
+  // still lands. One completion, on the compression prompt, through the panel.
+  modelList = [{ key: "acme/model", label: "Model", supportsReasoning: false, thinkingLevels: [] }];
+  const filled = await plugin.onPanelInvoke("memory.state");
+  for (let index = 0; index < 8; index += 1) {
+    const written = await plugin.onPanelInvoke("memory.save", {
+      context: filled.context,
+      scope: "user",
+      content: String(index).repeat(500),
+    });
+    assert.equal(written.ok, true);
+  }
+  const compacted = await plugin.onPanelInvoke("memory.save", {
+    context: filled.context,
+    scope: "user",
+    content: "After compaction.",
+  });
+  assert.equal(compacted.compressed, true, "the panel is told the level was compacted");
+  assert.equal(completions, 1, "one compression, one completion");
+  const activeUser = compacted.entries.filter((entry) => entry.scope === "user" && entry.validUntil === null);
+  assert.equal(activeUser.length, 2, "the compacted entry and the new one");
+  assert.equal(activeUser.some((entry) => entry.content === "After compaction."), true);
+  completions = 0;
 
   await plugin.onUnload();
   assert.equal(tools.size, 0);
@@ -85,16 +125,18 @@ test("panel management and the declared agent tool share durable memory through 
   assert.equal((await plugin.onPanelInvoke("memory.state")).code, "MEMORY_UNAVAILABLE");
 
   await plugin.onLoad();
-  assert.equal((await tools.get("memory").execute({ action: "recall" }, ctx)).memories[0].content, "Use pnpm.");
+  const afterReload = await tools.get("memory").execute({ action: "recall" }, ctx);
+  assert.equal(afterReload.memories.some((entry) => entry.content === "Use pnpm."), true);
   await assert.rejects(async () => execute({ action: "recall" }, ctx), { code: "MEMORY_UNAVAILABLE" });
   assert.equal(completions, 0);
   assert.equal(storedSettings.predictionsEnabled, false);
   assert.equal(storedSettings.enabled, undefined, "Memory does not pollute existing enhancement settings");
   const disk = JSON.parse(await readFile(join(directory, "memory.v1.json"), "utf8"));
   // A deleted entry stays on disk as superseded history rather than vanishing.
-  assert.equal(disk.entries.length, 2);
-  assert.equal(disk.entries.filter((entry) => entry.validUntil === null).length, 1);
+  const retired = disk.entries.find((entry) => entry.content === "Explain concisely.");
+  assert.equal(retired.validUntil !== null, true, "the deleted entry is retired, not erased");
   assert.equal(disk.entries.find((entry) => entry.scope === "project").owner, "path:/repo");
+  assert.equal(disk.entries.filter((entry) => entry.scope === "project" && entry.validUntil === null).length, 1);
 
   await plugin.onUnload();
   globalThis.pi.agent.registerTool = async () => { throw Object.assign(new Error("Tool permission not granted"), { code: "PERMISSION_DENIED" }); };
@@ -104,5 +146,5 @@ test("panel management and the declared agent tool share durable memory through 
   const manual = await plugin.onPanelInvoke("memory.save", { context: withoutGrant.context, scope: "user", content: "Manual management without tool access" });
   assert.equal(manual.ok, true);
   assert.equal(manual.toolAvailable, false);
-  assert.equal((await plugin.onPanelInvoke("enhancements.panelState")).apiVersion, 4);
+  assert.equal((await plugin.onPanelInvoke("enhancements.panelState")).apiVersion, 5);
 });

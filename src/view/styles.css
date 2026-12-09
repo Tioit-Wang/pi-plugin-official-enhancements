@@ -132,6 +132,27 @@
   --oe-error: #e02a2a;
 }
 
+/* --------------------------------------------------- host window capsule
+ *
+ * A detached panel is frameless: the host's preload renders minimize /
+ * maximize / close in a closed shadow root and paints them from two custom
+ * properties it samples off this page — once, when the document is ready.
+ * That sample can predate the palette the page actually settles in (this page
+ * learns its appearance from the host asynchronously), and a capsule painted
+ * for the opposite appearance resolves its glyphs to the page's own background
+ * colour: visible geometry, invisible buttons.
+ *
+ * The page therefore publishes the pair itself. An `!important` author
+ * declaration outranks the host's inline value, and custom properties inherit
+ * into the closed shadow root, so the capsule always matches the palette in
+ * use. Values are the page's real surface and ink, so a host that later
+ * re-samples on its own reaches the same answer.
+ */
+pi-plugin-panel-chrome {
+  --pi-plugin-panel-page-background: var(--oe-bg-primary) !important;
+  --pi-plugin-panel-page-foreground: var(--oe-text-primary) !important;
+}
+
 *,
 *::before,
 *::after {
@@ -995,18 +1016,65 @@ button {
   white-space: nowrap;
 }
 
-/* ----------------------------------------------------------------- memory */
+/* ------------------------------------------------------------- memory */
 
-.oe-memory-toolbar {
+.oe-memory {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/*
+ * One workspace, not three cards: the level, the search, the list and the
+ * record being read are one task. A single surface also stops the page from
+ * turning into a stack of settings blocks, which is what made the old layout
+ * read as a form rather than as a place to look things up.
+ */
+.oe-workspace {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 12px;
+  border-radius: var(--oe-radius-lg);
+  background: var(--oe-tile);
+  padding: 14px;
+}
+
+.oe-workspace-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.oe-workspace-heading {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.oe-workspace-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.oe-toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 10px;
 }
 
-.oe-memory-toolbar .oe-field {
-  flex: 1 1 200px;
-  margin: 0;
+.oe-toolbar-count {
+  margin-left: auto;
+  color: var(--oe-text-faint);
+  font-size: var(--oe-text-2xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .oe-search {
@@ -1040,90 +1108,85 @@ button {
   color: var(--oe-text-faint);
 }
 
-/* List and editor keep their own scroll, so a long list cannot push the form
-   out of reach. */
+/* The list and the record scroll independently: a long list never pushes the
+   record out of reach, and a long record never compresses the list. */
 .oe-split {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 340px);
-  align-items: start;
-  gap: 14px;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+  align-items: stretch;
+  gap: 12px;
+  min-height: 0;
 }
 
 .oe-pane {
   display: flex;
   min-width: 0;
   flex-direction: column;
-  gap: 10px;
-  border-radius: var(--oe-radius-lg);
-  background: var(--oe-tile);
-  padding: 12px;
-}
-
-/* The label and its options wrap as two blocks before the label is allowed to
-   stack one character per line. */
-.oe-scope-row > .oe-row-text {
-  flex: 0 1 auto;
-}
-
-.oe-scope-row > .oe-row-control {
-  flex: 1 1 auto;
-  max-width: 100%;
-  justify-content: flex-end;
+  gap: 8px;
+  border-radius: var(--oe-radius-md-plus);
+  background: var(--oe-tile-deep);
+  padding: 10px;
 }
 
 .oe-pane-list {
-  max-height: 46vh;
+  max-height: 52vh;
   overflow-y: auto;
 }
 
-.oe-pane-editor {
-  position: sticky;
-  top: 0;
-}
-
-.oe-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+/* The record sits on the raised layer: it is the thing being read. */
+.oe-pane-detail {
+  max-height: 52vh;
+  overflow-y: auto;
+  background: var(--oe-raised);
+  box-shadow: var(--oe-raised-shadow);
 }
 
 .oe-entry {
-  position: relative;
   display: flex;
+  width: 100%;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
+  border: 0;
   border-radius: var(--oe-radius-md);
-  padding: 8px;
-  transition: background var(--oe-duration) var(--oe-ease);
+  background: transparent;
+  color: inherit;
+  padding: 9px 10px;
+  text-align: left;
+  transition:
+    background var(--oe-duration) var(--oe-ease),
+    box-shadow var(--oe-duration) var(--oe-ease);
 }
 
-.oe-entry:hover {
+.oe-entry:hover:not(:disabled) {
   background: var(--oe-hover);
 }
 
 .oe-entry[data-active="true"] {
-  background: var(--oe-tile-deep);
+  background: var(--oe-tile-hover);
   box-shadow: inset 2px 0 0 var(--oe-accent);
 }
 
-.oe-entry-main {
+.oe-entry:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.oe-entry-head {
   display: flex;
-  flex-direction: column;
-  gap: 3px;
-  width: 100%;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  text-align: left;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .oe-entry-title {
+  min-width: 0;
+  overflow: hidden;
   color: var(--oe-text-primary);
   font-size: var(--oe-text-md-plus);
   font-weight: 500;
   line-height: var(--oe-leading-compact);
-  overflow-wrap: anywhere;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .oe-entry-body {
@@ -1145,17 +1208,56 @@ button {
   font-size: var(--oe-text-2xs);
 }
 
-.oe-entry-actions {
+.oe-detail {
   display: flex;
-  align-items: center;
-  gap: 2px;
-  opacity: 0;
-  transition: opacity var(--oe-duration) var(--oe-ease);
+  flex-direction: column;
+  gap: 12px;
 }
 
-.oe-entry:hover .oe-entry-actions,
-.oe-entry:focus-within .oe-entry-actions {
-  opacity: 1;
+.oe-detail-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.oe-detail-title {
+  min-width: 0;
+  font-size: var(--oe-text-md-plus);
+  font-weight: 600;
+  line-height: var(--oe-leading-compact);
+  overflow-wrap: anywhere;
+}
+
+.oe-detail-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 2px;
+}
+
+.oe-detail-body {
+  color: var(--oe-text-primary);
+  font-size: var(--oe-text-sm-plus);
+  line-height: var(--oe-leading-relaxed);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.oe-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  border-top: 1px solid var(--oe-border);
+  padding-top: 8px;
+  color: var(--oe-text-faint);
+  font-size: var(--oe-text-2xs);
+}
+
+.oe-detail-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
 .oe-entry-confirm {
@@ -1211,40 +1313,12 @@ button {
   transform: rotate(180deg);
 }
 
-/* Needed where the confirm strip reuses this class as its container. */
-.oe-entry-confirm > .oe-row-text {
-  flex: 0 1 auto;
-}
-
 .oe-entry-confirm p {
   flex: 1 1 160px;
   color: var(--oe-text-secondary);
   font-size: var(--oe-text-sm);
 }
 
-.oe-proposal-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.oe-proposal {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  border-radius: var(--oe-radius-md);
-  background: var(--oe-tile);
-  box-shadow: inset 2px 0 0 var(--oe-accent);
-  padding: 10px 12px;
-}
-
-.oe-proposal-body {
-  color: var(--oe-text-secondary);
-  font-size: var(--oe-text-sm);
-  line-height: var(--oe-leading-body);
-  overflow-wrap: anywhere;
-  white-space: pre-wrap;
-}
 
 .oe-empty {
   display: flex;
@@ -1273,11 +1347,14 @@ button {
 }
 
 @media (max-width: 700px) {
-  /* The scope row only carries a label and options; at this width they share
-     one column instead of squeezing the label into a wrapped stack. */
-  .oe-memory-toolbar,
-  .oe-scope-row {
+  /* The level switch, the search field and the count share one row until they
+     no longer fit, then they wrap instead of shrinking into unreadable pills. */
+  .oe-toolbar {
     flex-wrap: wrap;
+  }
+
+  .oe-toolbar-count {
+    margin-left: 0;
   }
 }
 
@@ -1346,8 +1423,9 @@ button {
     max-height: none;
   }
 
-  .oe-pane-editor {
-    position: static;
+  /* One column: reading order decides, so neither pane clips its content. */
+  .oe-pane-detail {
+    max-height: none;
   }
 
   .oe-grid-2 {

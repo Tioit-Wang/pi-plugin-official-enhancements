@@ -9,6 +9,7 @@
 "use strict";
 
 const { createMemoryService } = require("./memory/service.js");
+const { MEMORY_COMPRESSION_PROMPT, MEMORY_GUIDANCE } = require("./memory/prompts.js");
 const memoryDescriptor = require("./manifest.json").contributes.agentTools.find((tool) => tool.name === "memory");
 let memoryService = null;
 let memoryToolAvailable = false;
@@ -16,6 +17,77 @@ let memoryToolAvailable = false;
 function memory() {
   if (!memoryService) throw Object.assign(new Error("Memory is unavailable. Reload the plugin."), { code: "MEMORY_UNAVAILABLE" });
   return memoryService;
+}
+
+/**
+ * Compressions per rolling minute.
+ *
+ * A full level is a maintenance event, not a per-turn one, and each compression
+ * spends a completion from the same host budget the user's own requests draw
+ * on. One attempt per minute keeps the budget for the work the user asked for.
+ */
+const MEMORY_COMPRESSIONS_PER_MINUTE = 1;
+/** Most replacements accepted from one compression answer. */
+const MEMORY_COMPRESSION_MAX_ITEMS = 64;
+
+/**
+ * The replacements a compression answer carries, or `null`.
+ *
+ * Models wrap JSON in prose or a fence, and the two failure modes here are
+ * indistinguishable to the caller — a refused compression is retried never and
+ * surfaced as the original capacity error — so every malformed shape collapses
+ * to `null` instead of throwing.
+ */
+function parseMemoryReplacements(text) {
+  const raw = String(text ?? "").trim();
+  if (!raw) return null;
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(raw);
+  const body = fenced ? fenced[1].trim() : raw;
+  const start = body.search(/[[{]/);
+  if (start < 0) return null;
+  const end = Math.max(body.lastIndexOf("]"), body.lastIndexOf("}"));
+  if (end <= start) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(body.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+  const items = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.memories) ? parsed.memories : null;
+  if (!items) return null;
+  const replacements = items
+    .slice(0, MEMORY_COMPRESSION_MAX_ITEMS)
+    .filter((item) => item && typeof item.content === "string")
+    .map((item) => ({
+      title: typeof item.title === "string" ? item.title : "",
+      content: item.content,
+    }));
+  return replacements.length ? replacements : null;
+}
+
+/**
+ * Ask the plugin's own model to compact one memory level.
+ *
+ * The service validates everything that comes back and retires the old rows
+ * itself; this function only chooses a model, spends a completion slot, and
+ * parses the answer. Every failure returns `null` so the write keeps its
+ * original capacity error rather than inventing a different one.
+ */
+async function compressMemoryLevel({ scope, budget, maxEntries, entries }) {
+  if (!Array.isArray(entries) || entries.length < 2) return null;
+  const models = await listModels();
+  const resolved = await resolveCompletionModel(models, "");
+  if (!resolved.modelKey) return null;
+  if (!takeCompletionSlot("memory", MEMORY_COMPRESSIONS_PER_MINUTE)) return null;
+  const result = await pi.agent.complete({
+    modelKey: resolved.modelKey,
+    system: MEMORY_COMPRESSION_PROMPT,
+    messages: [{
+      role: "user",
+      content: JSON.stringify({ scope, budget, maxEntries, entries }),
+    }],
+  });
+  return parseMemoryReplacements(result?.text);
 }
 
 /** Longest suggestion kept; the placeholder shows one line and ellipsizes. */
@@ -107,6 +179,13 @@ const DEFAULT_SETTINGS = Object.freeze({
   titleThinkingLevel: "",
   titlePrompt: DEFAULT_TITLE_PROMPT,
   titleMaxChars: DEFAULT_TITLE_MAX_CHARS,
+  /**
+   * The model the last conversation selected, remembered so an enhancement
+   * still has an answer when no conversation is open. It is not a default
+   * anyone sets: the host has no app-wide default model any more, so the most
+   * recent session choice is all a fresh panel can know.
+   */
+  recentModelKey: "",
 });
 
 /**
@@ -209,6 +288,7 @@ function normalizeSettings(raw) {
       TITLE_MAX_CHARS_LIMIT,
       DEFAULT_TITLE_MAX_CHARS,
     ),
+    recentModelKey: asString(source.recentModelKey, ""),
   };
 }
 
@@ -260,14 +340,19 @@ async function listModels() {
   }
 }
 
-/** The configured key when it still exists, else the user's default model. */
-function pickModelKey(configuredKey, models) {
-  const available = models.filter(
-    (model) => typeof model?.key === "string" && model.key.includes("/"),
-  );
-  if (configuredKey && available.some((model) => model.key === configuredKey)) return configuredKey;
-  const preferred = available.find((model) => model.isDefault) ?? available[0];
-  return preferred?.key ?? "";
+/**
+ * Remember the model a conversation selected.
+ *
+ * The host keeps no application-wide default model, so the only thing a panel
+ * can honestly fall back to is the model the last conversation used. It is
+ * written back as a setting so it survives a reload; a write that fails leaves
+ * the previous value in place, which is only a slightly older answer.
+ */
+function rememberSessionModel(modelKey, models) {
+  if (!modelKey) return;
+  if (!models.some((model) => model?.key === modelKey)) return;
+  if (cachedSettings?.recentModelKey === modelKey) return;
+  void writeSettings({ recentModelKey: modelKey }).catch(() => {});
 }
 
 /**
@@ -314,21 +399,28 @@ function stripWrapping(text) {
 /**
  * The model one capability runs on.
  *
- * The session's own model comes first: work written by the model that will
- * answer the message reads like the conversation around it. A user-set key
- * (`configuredKey`) overrides that while it is available; when it is not —
- * removed from its provider, disabled, or rejected by the provider — the
- * session model is used again, and the caller is told which one answered.
+ * In order: the model the user pinned for this capability, the model the call
+ * itself named (`liveKey`, e.g. the Composer's own model), the model the open
+ * conversation answers with, the model the last conversation selected, and
+ * finally whatever is enabled so a fresh profile still works. There is no
+ * application default model to consult — the host stopped having one — so "the
+ * most recent session choice" is the honest last resort, and the panel shows
+ * that same name so the setting never lies about which model will answer.
  */
-async function resolveCompletionModel(models, configuredKey) {
+async function resolveCompletionModel(models, configuredKey, liveKey = "") {
   const available = models.filter(
     (model) => typeof model?.key === "string" && model.key.includes("/"),
   );
   const has = (key) => Boolean(key) && available.some((model) => model.key === key);
   const sessionModelKey = await readSessionModelKey();
+  rememberSessionModel(sessionModelKey, available);
   const requested = asString(configuredKey, "");
   if (requested && has(requested)) {
     return { modelKey: requested, source: "specified", fellBack: false, sessionModelKey };
+  }
+  const live = asString(liveKey, "");
+  if (live && has(live)) {
+    return { modelKey: live, source: "session", fellBack: Boolean(requested), sessionModelKey };
   }
   if (has(sessionModelKey)) {
     return {
@@ -338,10 +430,14 @@ async function resolveCompletionModel(models, configuredKey) {
       sessionModelKey,
     };
   }
-  const fallback = available.find((model) => model.isDefault) ?? available[0];
+  const recent = asString(cachedSettings?.recentModelKey, "");
+  if (recent && has(recent)) {
+    return { modelKey: recent, source: "recent", fellBack: Boolean(requested), sessionModelKey };
+  }
+  const fallback = available[0];
   return {
     modelKey: fallback?.key ?? "",
-    source: fallback ? "default" : "none",
+    source: fallback ? "available" : "none",
     fellBack: Boolean(requested),
     sessionModelKey,
   };
@@ -634,7 +730,10 @@ async function enhanceText(text, modelKeyFromHost) {
 
   const models = await listModels();
   if (!isCurrent("promptEnhancementEnabled", revision)) throw await enhancementDisabledError();
-  const modelKey = pickModelKey(settings.enhancementModelKey || modelKeyFromHost || "", models);
+  // The pinned model, then the model the Composer named, then the session's own
+  // — the same chain the panel's picker describes.
+  const resolved = await resolveCompletionModel(models, settings.enhancementModelKey, modelKeyFromHost);
+  const modelKey = resolved.modelKey;
   if (!modelKey) {
     throw Object.assign(new Error("no model is available"), { code: "ENHANCEMENT_NO_MODEL" });
   }
@@ -808,30 +907,33 @@ function runTitleForTurn(payload) {
  * sanitizer silently drops — which is exactly what a switch that flips back on
  * its own looks like.
  */
-const STATE_API_VERSION = 4;
+const STATE_API_VERSION = 5;
 
 /**
  * Everything the view and the renderer slots need to draw their controls.
  *
- * `sessionModelKey` is the model the open conversation will answer with; the
- * prediction switch uses it by default, so the view shows it next to the picker
- * instead of making the user guess what "session model" means right now.
+ * `sessionModelKey` is the model the open conversation will answer with, and
+ * `recentModelKey` the one the last conversation used. Together they are what
+ * the "follow the session" option can promise while no conversation is open,
+ * so the view names them instead of leaving the word "session" undefined.
  */
 async function state() {
   const [settings, models] = await Promise.all([readSettings(), listModels()]);
   const sessionModelKey = await readSessionModelKey();
+  rememberSessionModel(sessionModelKey, models);
   return {
     apiVersion: STATE_API_VERSION,
     settings,
     titleMaxCharsLimit: TITLE_MAX_CHARS_LIMIT,
     promptMaxChars: PROMPT_MAX_CHARS,
-    // What the window offers as "default" for each editable prompt.
+    // What the panel puts back when an instruction is left blank.
     promptDefaults: {
       predictionPrompt: DEFAULT_PREDICTION_PROMPT,
       enhancementPrompt: DEFAULT_ENHANCEMENT_PROMPT,
       titlePrompt: DEFAULT_TITLE_PROMPT,
     },
     sessionModelKey,
+    recentModelKey: settings.recentModelKey,
     suggestionsPerMinute: SUGGESTIONS_PER_MINUTE,
     // Whether the running host exposes the composer suggestion channel, and why
     // the last hand-off was refused. The window says either outright instead of
@@ -887,8 +989,6 @@ const PANEL_CHANNELS = {
   "memory.settings": async (payload) => ({ ...await memory().updateSettings(payload?.partial), toolAvailable: memoryToolAvailable }),
   "memory.save": async (payload) => ({ ...await memory().save(payload), toolAvailable: memoryToolAvailable }),
   "memory.delete": async (payload) => ({ ...await memory().remove(payload), toolAvailable: memoryToolAvailable }),
-  "memory.acceptProposal": async (payload) => ({ ...await memory().acceptProposal(payload), toolAvailable: memoryToolAvailable }),
-  "memory.rejectProposal": async (payload) => ({ ...await memory().rejectProposal(payload), toolAvailable: memoryToolAvailable }),
   "enhancements.panelState": () => state(),
   "enhancements.saveSettings": async (payload) => {
     const saved = await writeSettings(payload ?? {});
@@ -900,8 +1000,8 @@ const PANEL_CHANNELS = {
     if (!isCurrent("promptEnhancementEnabled", revision)) throw await enhancementDisabledError();
     const models = await listModels();
     if (!isCurrent("promptEnhancementEnabled", revision)) throw await enhancementDisabledError();
-    const requested = asString(payload?.modelKey, "") || settings.enhancementModelKey;
-    const modelKey = pickModelKey(requested, models);
+    const resolved = await resolveCompletionModel(models, asString(payload?.modelKey, "") || settings.enhancementModelKey);
+    const modelKey = resolved.modelKey;
     if (!modelKey) {
       throw Object.assign(new Error("no model is available"), { code: "ENHANCEMENT_NO_MODEL" });
     }
@@ -987,11 +1087,18 @@ async function registerCommands() {
  */
 async function onLoad() {
   await memoryService?.dispose();
-  const loadedMemory = createMemoryService(pi);
+  const loadedMemory = createMemoryService(pi, { compress: compressMemoryLevel });
   memoryService = loadedMemory;
   memoryToolAvailable = false;
   try {
-    await pi.agent.registerTool({ ...memoryDescriptor, execute: (args, ctx) => loadedMemory.execute(args, ctx) });
+    // The tool's description is this plugin's instruction channel: every request
+    // carries it, so the guidance ships from one module and changes with the
+    // plugin version instead of drifting between manifest and runtime.
+    await pi.agent.registerTool({
+      ...memoryDescriptor,
+      description: MEMORY_GUIDANCE,
+      execute: (args, ctx) => loadedMemory.execute(args, ctx),
+    });
     memoryToolAvailable = true;
   } catch {
     // A missing tool grant must not disable the three existing enhancements.

@@ -1,4 +1,5 @@
 "use strict";
+const { randomUUID } = require("node:crypto");
 
 /**
  * Two durable levels only: user (cross-project preferences) and project
@@ -41,7 +42,10 @@ function projectOwner(projectPath) {
   return normalized ? `path:${normalized}` : null;
 }
 const LIMITS = Object.freeze({
-  // User memory is injected in full every turn, so it stays small.
+  // Memory never rides in a prompt by itself: it reaches a conversation only as
+  // the result of a `recall` the assistant asked for. The user level is still
+  // kept small, because one preference can outrank any project fact and a long
+  // list of them is a long list of things that can be wrong.
   userContentChars: 500,
   userEntries: 50,
   userTotalChars: 4000,
@@ -50,7 +54,6 @@ const LIMITS = Object.freeze({
   projectTotalChars: 32 * 1024,
   recallEntries: 20,
   recallChars: 6000,
-  proposals: 20,
   fileBytes: 4 * 1024 * 1024,
 });
 const DEFAULTS = Object.freeze({ enabled: false, userEnabled: true, projectEnabled: true, aiReadEnabled: true, aiWriteEnabled: false });
@@ -119,21 +122,65 @@ function isActive(entry) {
   return entry.validUntil === null || entry.validUntil === undefined;
 }
 /**
- * A pending user-level proposal. The assistant may only suggest these; the
- * panel turns one into an entry. Keeping them in the document means a proposal
- * survives a reload instead of vanishing with the tool result that carried it.
+ * A document's one shape.
+ *
+ * Memory used to keep a second list: user-level memories the assistant had
+ * written, waiting for the user to confirm them. That list is gone — an
+ * assistant write is in force at once — and the array is still accepted on
+ * read so a file written by an older build opens instead of failing closed.
+ * Anything still pending there was already the user's to keep, so it is adopted
+ * into the user level rather than dropped. The next write persists the reduced
+ * shape, because this returns the document that gets written.
  */
-function validateProposals(raw) {
-  if (!Array.isArray(raw.proposals) || raw.proposals.length > LIMITS.proposals) throw new Error("proposals");
-  const ids = new Set();
-  for (const proposal of raw.proposals) {
-    fields(proposal, ["id", "title", "content", "createdAt"]);
-    if (typeof proposal.id !== "string" || !/^[a-zA-Z0-9-]{1,80}$/.test(proposal.id) || ids.has(proposal.id)) throw new Error("proposalIdentity");
-    if (contentText(proposal.content, "user") !== proposal.content) throw new Error("proposalContent");
-    if (typeof proposal.title !== "string" || proposal.title.length > 200 || proposal.title.includes("\0")) throw new Error("proposalTitle");
-    if (typeof proposal.createdAt !== "string" || !Number.isFinite(Date.parse(proposal.createdAt))) throw new Error("proposalTimestamp");
-    ids.add(proposal.id);
+function legacyProposals(raw) {
+  if (raw.proposals === undefined) return [];
+  if (!Array.isArray(raw.proposals)) throw new Error("proposals");
+  // The filter is the old writer's own contract: content within the user limit
+  // and without null bytes, a title of at most 200 characters. An item that
+  // breaks it could never have been written by a build that had proposals at
+  // all, so there is nothing to adopt from it — and failing the whole document
+  // would make the readable entries beside it unreadable too.
+  return raw.proposals.filter((item) => object(item)
+    && typeof item.content === "string"
+    && item.content.trim().length > 0
+    && item.content.length <= LIMITS.userContentChars
+    && !item.content.includes("\0")
+    && (item.title === undefined || (typeof item.title === "string"
+      && item.title.length <= 200
+      && !item.title.includes("\0"))));
+}
+
+/** One adopted entry per pending proposal, within the user level's own budget. */
+function adoptProposals(proposals, entries, counts) {
+  const limit = limitsFor("user");
+  let used = entries.filter((entry) => entry.scope === "user").reduce((sum, entry) => sum + entry.content.length, 0);
+  let taken = counts.get(JSON.stringify(["user", "local-user"])) ?? 0;
+  const adopted = [];
+  for (const proposal of proposals) {
+    const content = proposal.content.trim();
+    // A proposal that does not fit the user level's remaining budget is skipped
+    // rather than ending the migration: a later, shorter one may still fit.
+    if (taken >= limit.entries || used + content.length > limit.totalChars) continue;
+    const created = typeof proposal.createdAt === "string" && Number.isFinite(Date.parse(proposal.createdAt))
+      ? proposal.createdAt
+      : new Date().toISOString();
+    adopted.push({
+      id: randomUUID(),
+      scope: "user",
+      owner: "local-user",
+      title: typeof proposal.title === "string" ? proposal.title.trim() : "",
+      content,
+      revision: 1,
+      source: "ai",
+      createdAt: created,
+      updatedAt: created,
+      validUntil: null,
+      supersededBy: null,
+    });
+    taken += 1;
+    used += content.length;
   }
+  return adopted;
 }
 
 function validateDocument(raw) {
@@ -143,9 +190,10 @@ function validateDocument(raw) {
     settingsPatch(raw.settings);
     if (Object.keys(raw.settings).length !== Object.keys(DEFAULTS).length) throw new Error("settings");
     if (!Array.isArray(raw.entries) || raw.entries.length > LIMITS.userEntries + LIMITS.projectEntries) throw new Error("entries");
-    validateProposals(raw);
+    const proposals = legacyProposals(raw);
     const ids = new Set();
     const counts = new Map();
+    const entries = [];
     for (const entry of raw.entries) {
       fields(entry, ["id", "scope", "owner", "title", "content", "revision", "source", "createdAt", "updatedAt", "validUntil", "supersededBy"]);
       if (!SCOPES.includes(entry.scope) || typeof entry.id !== "string" || !/^[a-zA-Z0-9-]{1,80}$/.test(entry.id) || ids.has(entry.id)) throw new Error("identity");
@@ -161,8 +209,10 @@ function validateDocument(raw) {
       const key = JSON.stringify([entry.scope, entry.owner]);
       counts.set(key, (counts.get(key) ?? 0) + 1);
       if (counts.get(key) > limitsFor(entry.scope).entries) throw new Error("capacity");
+      entries.push(entry);
     }
-    return raw;
+    entries.push(...adoptProposals(proposals, entries, counts));
+    return { schemaVersion: raw.schemaVersion, settings: { ...raw.settings }, entries };
   } catch {
     fail("STORAGE_INVALID", "Memory storage is invalid or uses an unsupported version. It was not overwritten.");
   }

@@ -17,6 +17,24 @@ export function applyAppearance(appearance) {
   document.documentElement.dataset.base = base;
   document.documentElement.style.colorScheme = base;
 }
+/**
+ * The platform palette, resolved synchronously.
+ *
+ * The host's own panel theme falls back to exactly this when no explicit
+ * light/dark preference is stored, and the preload that paints the window
+ * capsule samples the page once — right after `DOMContentLoaded`. Waiting for
+ * `app.getAppearance` to answer would leave the page (and the capsule painted
+ * from it) in the opposite palette until that promise settles, so the first
+ * paint is derived here instead of being left to the stylesheet default.
+ */
+export function preferredBase() {
+  return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+}
+
+/** Paint the first frame in the likely palette; a real answer overrides it. */
+export function applyPreferredAppearance() {
+  applyAppearance({ base: preferredBase() });
+}
 
 /** Subscribe once without letting a late initial read replace a newer event. */
 export function watchAppearance(bridge, onLocale) {

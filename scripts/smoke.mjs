@@ -355,7 +355,7 @@ assert.equal(completions.at(-1).modelKey, "acme/session", "a missing configured 
 sessionModelKey = "";
 await plugin.onPanelInvoke("enhancements.saveSettings", { predictionModelKey: "" });
 await fireTurnEnded({ sessionId: "s1", turnId: "t8", reason: "completed" });
-assert.equal(completions.at(-1).modelKey, "acme/default", "with no session model the app default answers");
+assert.equal(completions.at(-1).modelKey, "acme/session", "with no session model the last session model answers");
 sessionModelKey = "acme/session";
 
 // --- suggestion: thinking level -----------------------------------------
@@ -424,7 +424,7 @@ assert.match(savedPrompts.settings.titlePrompt, /^You name a conversation/, "an 
 const withPrompts = await plugin.onPanelInvoke("enhancements.panelState", {});
 // The window refuses to trust an answer without this marker: it would come from
 // an older `main.js`, which discards the setting keys it does not know.
-assert.equal(withPrompts.apiVersion, 4, "state carries the shape version");
+assert.equal(withPrompts.apiVersion, 5, "state carries the shape version");
 for (const key of ["predictionPrompt", "enhancementPrompt", "titlePrompt"]) {
   assert.match(withPrompts.promptDefaults[key], /\S/, `${key} ships a built-in instruction`);
   assert.match(withPrompts.settings[key], /\S/, `${key} is never empty in state`);
@@ -519,9 +519,9 @@ assert.equal(panelState.titlesPerMinute, 3);
 
 const test = await plugin.onPanelInvoke("enhancements.testModel", {});
 assert.equal(test.ok, true);
-// The enhancement model is unset, so the app default answers 鈥?not the session
-// model: only the two prediction-style capabilities prefer the session's.
-assert.equal(test.modelKey, "acme/default");
+// The counterpart to the old app default: the last session's model is what a
+// fresh panel can know, and the connection test resolves the same chain.
+assert.equal(test.modelKey, "acme/session");
 
 const unknown = await plugin.onPanelInvoke("nope", {});
 assert.equal(unknown.ok, false);

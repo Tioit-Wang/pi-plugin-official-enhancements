@@ -1,7 +1,7 @@
 import React from "react";
 import { memoryCopy, memoryError } from "./memory-copy.js";
 import { Icon } from "./icons.jsx";
-import { Badge, Card, Empty, Field, Notice, Row, Segmented, Switch } from "./components.jsx";
+import { Badge, Empty, Field, Notice, Segmented, Switch } from "./components.jsx";
 
 const { useCallback, useEffect, useRef, useState } = React;
 const SCOPES = ["user", "project"];
@@ -12,22 +12,34 @@ function contextKey(context) {
 }
 
 /**
- * A settings surface for memory, on the same primitives as the capability
- * pages: switches on rows, filled fields, one tonal card per concern. The list
- * and the editor sit side by side so a long list never pushes the editor out of
- * view, which a single column did as soon as more than a few entries existed.
+ * The memory workspace.
+ *
+ * Settings and records are separated, because they answer different questions
+ * and are visited at different rates: the switches are read once, the records
+ * are read every time. So the switches fold into a disclosure whose summary
+ * states all four of them at a glance — opened by default while memory is off,
+ * which is the one moment they must be seen — and the rest of the page is a
+ * list beside the record it shows.
+ *
+ * A record is read before it is edited: clicking a row shows the full text with
+ * its own actions, and only "Edit" turns the row into a form. Nothing waits for
+ * a confirmation on the way in either — a memory the assistant wrote is already
+ * in force — so the surface has no queue, no accept, and no reject.
  *
  * It is still a standalone component: with no `bridge` prop it reads appearance
  * from the panel bridge itself, so the page can be opened on its own.
  */
-export function MemoryPanel({ bridge, disabled = false, locale: panelLocale, onProposalCount }) {
+export function MemoryPanel({ bridge, disabled = false, locale: panelLocale, onEnabled }) {
   const [snapshot, setSnapshot] = useState(null);
   const [standaloneLocale, setLocale] = useState("en");
   const locale = panelLocale ?? standaloneLocale;
+  const copy = memoryCopy(locale);
   const [scope, setScope] = useState("user");
-  const [draft, setDraft] = useState(EMPTY_DRAFT);
   const [query, setQuery] = useState("");
-  const [deleting, setDeleting] = useState(null);
+  const [selected, setSelected] = useState(null);
+  const [draft, setDraft] = useState(null);
+  const [deleting, setDeleting] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState(null);
@@ -37,7 +49,13 @@ export function MemoryPanel({ bridge, disabled = false, locale: panelLocale, onP
   const writing = useRef(false);
   const refreshPending = useRef(false);
   const editor = useRef(null);
-  const copy = memoryCopy(locale);
+
+  const reset = useCallback(() => {
+    setSelected(null);
+    setDraft(null);
+    setDeleting(false);
+    setQuery("");
+  }, []);
 
   const accept = useCallback((next) => {
     const changed = latest.current && contextKey(latest.current.context) !== contextKey(next.context);
@@ -45,13 +63,11 @@ export function MemoryPanel({ bridge, disabled = false, locale: panelLocale, onP
     setSnapshot(next);
     if (changed) {
       setScope("user");
-      setDraft(EMPTY_DRAFT);
-      setDeleting(null);
-      setQuery("");
+      reset();
       setNotice({ kind: "status", key: "contextChanged" });
     }
     return changed;
-  }, []);
+  }, [reset]);
 
   const load = useCallback(async () => {
     if (disabled || !live.current) return;
@@ -101,26 +117,25 @@ export function MemoryPanel({ bridge, disabled = false, locale: panelLocale, onP
     };
   }, [bridge, load, panelLocale == null]);
 
-  const mutate = useCallback(async (channel, payload, success, clearDraft = false) => {
-    if (disabled || writing.current || !live.current) return;
+  /** One write at a time; the newest snapshot wins and a stale answer is dropped. */
+  const mutate = useCallback(async (channel, payload, success) => {
+    if (disabled || writing.current || !live.current) return null;
     writing.current = true;
     const request = ++sequence.current;
     setSaving(true);
     setNotice(null);
     try {
       const next = await bridge.invoke(channel, payload);
-      if (!live.current || request !== sequence.current) return;
+      if (!live.current || request !== sequence.current) return null;
       if (!next || next.ok === false) throw next ?? {};
       const changed = accept(next);
-      if (clearDraft) {
-        setDraft(EMPTY_DRAFT);
-        setDeleting(null);
-      }
       if (!changed) setNotice({ kind: "status", key: success });
+      return next;
     } catch (error) {
       if (live.current && request === sequence.current) {
         setNotice({ kind: "alert", error });
       }
+      return null;
     } finally {
       writing.current = false;
       if (live.current && request === sequence.current) {
@@ -132,267 +147,311 @@ export function MemoryPanel({ bridge, disabled = false, locale: panelLocale, onP
       }
     }
   }, [bridge, disabled, accept, load]);
-
-  const proposals = snapshot?.proposals ?? [];
-  useEffect(() => {
-    onProposalCount?.(proposals.length);
-  }, [proposals.length, onProposalCount]);
-
-  const busy = disabled || loading || saving;
   const settings = snapshot?.settings;
+  useEffect(() => {
+    if (settings) onEnabled?.(settings.enabled === true);
+  }, [settings?.enabled, onEnabled]);
+  const entries = snapshot?.entries ?? [];
+  // Settings start open while memory is off, which is the one moment they must
+  // be seen; from then on the disclosure keeps whatever the user chose.
+  useEffect(() => {
+    if (!snapshot?.settings) return;
+    setSettingsOpen((current) => current ?? !snapshot.settings.enabled);
+  }, [snapshot?.settings?.enabled]);
+
   const available = { user: true, project: Boolean(snapshot?.context?.projectKey) };
+  const busy = disabled || loading || saving;
   const maxChars = snapshot?.limits?.[scope]?.contentChars ?? 2000;
-  const valid = draft.content.trim().length > 0 && draft.content.length <= maxChars;
-  const scoped = (snapshot?.entries ?? []).filter((entry) => entry.scope === scope);
-  const filtered = scoped.filter((entry) => entry.content.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
+  const scoped = entries.filter((entry) => entry.scope === scope);
+  const needle = query.trim().toLocaleLowerCase();
+  const listed = needle
+    ? scoped.filter((entry) => `${entry.title ?? ""}\n${entry.content}`.toLocaleLowerCase().includes(needle))
+    : scoped;
+  const record = selected ? entries.find((entry) => entry.id === selected) ?? null : null;
+  const valid = Boolean(draft) && draft.content.trim().length > 0 && draft.content.length <= maxChars;
+  const openSettings = settingsOpen ?? false;
+  const levelName = (level) => (available[level] ? copy[level] : `${copy[level]} · ${copy.noProject}`);
+  const activeLevels = settings
+    ? [settings.userEnabled, settings.projectEnabled].filter(Boolean).length === 2
+      ? copy.levelsBoth
+      : settings.projectEnabled
+        ? copy.scopeProject
+        : settings.userEnabled
+          ? copy.scopeUser
+          : copy.levelsNone
+    : "";
+
+  const formatDate = (value) => {
+    try {
+      const date = new Date(value);
+      if (!Number.isFinite(date.getTime())) return "";
+      return new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(date);
+    } catch {
+      return "";
+    }
+  };
+
   const setOption = (key) => void mutate("memory.settings", { partial: { [key]: !settings[key] } }, "settingsSaved");
-  const saveDraft = (event) => {
-    event.preventDefault();
-    if (!valid || !available[scope]) return;
-    void mutate("memory.save", {
-      context: snapshot.context,
-      scope,
-      title: draft.title,
-      content: draft.content,
-      ...(draft.id ? { id: draft.id, expectedRevision: draft.revision } : {}),
-    }, "saved", true);
+  const pickScope = (value) => {
+    if (!available[value]) return;
+    setScope(value);
+    reset();
+  };
+  const openRecord = (entry) => {
+    setSelected(entry.id);
+    setDraft(null);
+    setDeleting(false);
+  };
+  const startCreate = () => {
+    setSelected(null);
+    setDeleting(false);
+    setDraft({ ...EMPTY_DRAFT });
+    window.setTimeout(() => editor.current?.focus(), 0);
   };
   const startEdit = (entry) => {
+    setDeleting(false);
     setDraft({ id: entry.id, title: entry.title ?? "", content: entry.content, revision: entry.revision });
-    setDeleting(null);
-    editor.current?.focus();
+    window.setTimeout(() => editor.current?.focus(), 0);
+  };
+  const saveDraft = async (event) => {
+    event.preventDefault();
+    if (!valid || !available[scope]) return;
+    const pending = draft;
+    const next = await mutate("memory.save", {
+      context: snapshot.context,
+      scope,
+      title: pending.title,
+      content: pending.content,
+      ...(pending.id ? { id: pending.id, expectedRevision: pending.revision } : {}),
+    }, "saved");
+    if (!next) return;
+    setDraft(null);
+    const written = (next.entries ?? []).find((entry) => entry.scope === scope
+      && entry.content === pending.content.trim());
+    setSelected(written?.id ?? null);
+    // A full level is compressed before the write lands, so say so: the list on
+    // the left is not the list the user was looking at a moment ago.
+    if (next.compressed) setNotice({ kind: "status", key: "compressed" });
+  };
+  const removeRecord = async (entry) => {
+    const next = await mutate("memory.delete", {
+      context: snapshot.context,
+      scope,
+      id: entry.id,
+      expectedRevision: entry.revision,
+    }, "deleted");
+    if (!next) return;
+    setSelected(null);
+    setDraft(null);
+    setDeleting(false);
   };
 
-  if (!settings && disabled) {
+  if (!settings) {
     return (
-      <Card>
-        <Notice tone="warn">{copy.unavailable}</Notice>
-      </Card>
+      <div className="oe-stack" lang={locale}>
+        {notice ? (
+          <Notice tone={notice.kind === "alert" ? "error" : "info"} role={notice.kind === "alert" ? "alert" : "status"}>
+            {notice.kind === "alert" ? memoryError(locale, notice.error) : copy[notice.key]}
+          </Notice>
+        ) : null}
+        <p className="oe-hint">{loading || !disabled ? copy.loading : copy.unavailable}</p>
+      </div>
     );
   }
 
   return (
-    <div className="oe-stack" lang={locale}>
+    <div className="oe-memory" lang={locale}>
       {notice ? (
         <Notice tone={notice.kind === "alert" ? "error" : "info"} role={notice.kind === "alert" ? "alert" : "status"}>
           {notice.kind === "alert" ? memoryError(locale, notice.error) : copy[notice.key]}
         </Notice>
       ) : null}
-      {loading && !settings ? <p className="oe-hint">{copy.loading}</p> : null}
+      {snapshot.toolAvailable === false ? <Notice tone="warn">{copy.toolsUnavailable}</Notice> : null}
 
-      {settings ? (
-        <>
-          {snapshot.toolAvailable === false ? <Notice tone="warn">{copy.toolsUnavailable}</Notice> : null}
+      {/* Settings answer "how does memory behave"; the records answer "what is
+          in it". The disclosure keeps the second question in view. */}
+      <details
+        className="oe-disclosure"
+        open={openSettings}
+        onToggle={(event) => setSettingsOpen(event.currentTarget.open)}
+      >
+        <summary>
+          <span className="oe-summary-line">
+            <Icon name="sliders" />
+            <span>{copy.settings}</span>
+          </span>
+          <span className="oe-summary-line">
+            <span>
+              {copy.settingsSummary({
+                enabled: settings.enabled,
+                levels: activeLevels,
+                read: settings.aiReadEnabled,
+                write: settings.aiWriteEnabled,
+              })}
+            </span>
+            <Icon name="chevron" className="oe-disclosure-caret" />
+          </span>
+        </summary>
+        <div className="oe-disclosure-body">
+          <div className="oe-row">
+            <div className="oe-row-text">
+              <span className="oe-row-title">{copy.enabled}</span>
+              {!settings.enabled ? <span className="oe-row-hint">{copy.disabledHint}</span> : null}
+            </div>
+            <div className="oe-row-control">
+              <Switch checked={settings.enabled} label={copy.enabled} disabled={busy} onChange={() => setOption("enabled")} />
+            </div>
+          </div>
+          <div className="oe-row">
+            <div className="oe-row-text">
+              <span className="oe-row-title">{copy.scopeHeading}</span>
+            </div>
+            <div className="oe-row-control">
+              <Segmented
+                label={copy.scopeHeading}
+                value={[settings.userEnabled, settings.projectEnabled].filter(Boolean).length === 2
+                  ? "both"
+                  : settings.projectEnabled ? "project" : settings.userEnabled ? "user" : "none"}
+                disabled={busy}
+                options={[
+                  { value: "user", label: copy.user },
+                  { value: "project", label: copy.project },
+                  { value: "both", label: copy.both },
+                  { value: "none", label: copy.none },
+                ]}
+                onChange={(value) => void mutate("memory.settings", {
+                  partial: { userEnabled: value === "user" || value === "both", projectEnabled: value === "project" || value === "both" },
+                }, "settingsSaved")}
+              />
+            </div>
+          </div>
+          <p className="oe-hint">{copy.userHint} {copy.projectHint}</p>
+          <div className="oe-row">
+            <div className="oe-row-text">
+              <span className="oe-row-title">{copy.aiReadEnabled}</span>
+              <span className="oe-row-hint">{copy.aiReadHint}</span>
+            </div>
+            <div className="oe-row-control">
+              <Switch
+                checked={settings.aiReadEnabled}
+                label={copy.aiReadEnabled}
+                disabled={busy || snapshot.toolAvailable === false}
+                onChange={() => setOption("aiReadEnabled")}
+              />
+            </div>
+          </div>
+          <div className="oe-row">
+            <div className="oe-row-text">
+              <span className="oe-row-title">{copy.aiWriteEnabled}</span>
+              <span className="oe-row-hint">{copy.aiWriteHint}</span>
+            </div>
+            <div className="oe-row-control">
+              <Switch
+                checked={settings.aiWriteEnabled}
+                label={copy.aiWriteEnabled}
+                disabled={busy || snapshot.toolAvailable === false}
+                onChange={() => setOption("aiWriteEnabled")}
+              />
+            </div>
+          </div>
+          <p className="oe-footer-note">{copy.privacy}</p>
+        </div>
+      </details>
 
-          <Card title={copy.title} caption={copy.description}>
-            <Row
-              title={copy.enabled}
-              hint={!settings.enabled ? copy.disabledHint : null}
-              control={
-                <Switch
-                  checked={settings.enabled}
-                  label={copy.enabled}
-                  disabled={busy}
-                  onChange={() => setOption("enabled")}
-                />
-              }
-            />
-            <Row
-              title={copy.scopeHeading}
-              control={
-                <Segmented
-                  label={copy.scopeHeading}
-                  value={[settings.userEnabled, settings.projectEnabled].filter(Boolean).length === 2 ? "both" : settings.projectEnabled ? "project" : settings.userEnabled ? "user" : "none"}
-                  disabled={busy}
-                  options={[
-                    { value: "user", label: copy.user },
-                    { value: "project", label: copy.project },
-                    { value: "both", label: copy.both },
-                    { value: "none", label: copy.none },
-                  ]}
-                  onChange={(value) =>
-                    void mutate("memory.settings", {
-                      partial: { userEnabled: value === "user" || value === "both", projectEnabled: value === "project" || value === "both" },
-                    }, "settingsSaved")
-                  }
-                />
-              }
-            />
-            <p className="oe-hint">
-              {copy.userHint} {copy.projectHint}
+      <section className="oe-workspace" aria-label={copy.manage}>
+        <header className="oe-workspace-head">
+          <div className="oe-workspace-heading">
+            <h3 className="oe-card-title">{copy.manage}</h3>
+            <p className="oe-card-caption">
+              {scope === "project" && snapshot.context.projectKey
+                ? `${copy.currentProject}: ${snapshot.context.projectLabel || snapshot.context.projectKey}`
+                : copy.count(scoped.length)}
             </p>
-            <hr className="oe-separator" />
-            <Row
-              title={copy.aiReadEnabled}
-              hint={copy.aiReadHint}
-              control={
-                <Switch
-                  checked={settings.aiReadEnabled}
-                  label={copy.aiReadEnabled}
-                  disabled={busy || snapshot.toolAvailable === false}
-                  onChange={() => setOption("aiReadEnabled")}
-                />
-              }
-            />
-            <Row
-              title={copy.aiWriteEnabled}
-              hint={copy.aiWriteHint}
-              control={
-                <Switch
-                  checked={settings.aiWriteEnabled}
-                  label={copy.aiWriteEnabled}
-                  disabled={busy || snapshot.toolAvailable === false}
-                  onChange={() => setOption("aiWriteEnabled")}
-                />
-              }
-            />
-            <p className="oe-footer-note">{copy.privacy}</p>
-          </Card>
+          </div>
+          <div className="oe-workspace-actions">
+            <button
+              type="button"
+              className="oe-btn oe-btn-secondary"
+              disabled={busy || !available[scope]}
+              onClick={startCreate}
+            >
+              <Icon name="plus" />
+              {copy.newEntry}
+            </button>
+            <button
+              type="button"
+              className="oe-icon-btn"
+              title={copy.refresh}
+              aria-label={copy.refresh}
+              disabled={busy}
+              onClick={() => void load()}
+            >
+              <Icon name="refresh" />
+            </button>
+          </div>
+        </header>
 
-          <Card
-            title={copy.proposals}
-            caption={copy.proposalHint}
-            action={<Badge tone={proposals.length ? "accent" : "off"}>{proposals.length}</Badge>}
-          >
-            {proposals.length === 0 ? (
-              <Empty icon="check">{copy.proposalNone}</Empty>
+        <div className="oe-toolbar">
+          <Segmented
+            label={copy.scope}
+            value={scope}
+            disabled={busy}
+            options={SCOPES.map((level) => ({
+              value: level,
+              label: levelName(level),
+              // A level with no project behind it stays visible and unusable.
+              disabled: !available[level],
+            }))}
+            onChange={pickScope}
+          />
+          <label className="oe-search">
+            <Icon name="search" />
+            <input
+              type="search"
+              value={query}
+              disabled={busy}
+              placeholder={copy.search}
+              aria-label={copy.search}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </label>
+          <span className="oe-toolbar-count">{copy.count(listed.length)}</span>
+        </div>
+
+        {/* Two panes with their own scroll: a long list never pushes the record
+            out of reach, and the record never has to be clipped to fit. */}
+        <div className="oe-split">
+          <div className="oe-pane oe-pane-list" role="list">
+            {listed.length === 0 ? (
+              <Empty icon="brain">{scoped.length ? copy.noResults : copy.empty}</Empty>
             ) : (
-              <ul className="oe-proposal-list">
-                {proposals.map((proposal) => (
-                  <li key={proposal.id} className="oe-proposal">
-                    {proposal.title ? <p className="oe-entry-title">{proposal.title}</p> : null}
-                    <p className="oe-proposal-body">{proposal.content}</p>
-                    <div className="oe-editor-actions">
-                      <button
-                        className="oe-btn oe-btn-primary"
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void mutate("memory.acceptProposal", { id: proposal.id }, "proposalAccepted")}
-                      >
-                        {copy.proposalAccept}
-                      </button>
-                      <button
-                        type="button"
-                        className="oe-btn oe-btn-ghost"
-                        disabled={busy}
-                        onClick={() => void mutate("memory.rejectProposal", { id: proposal.id }, "proposalRejected")}
-                      >
-                        {copy.proposalReject}
-                      </button>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </Card>
-
-          <Card
-            title={copy.manage}
-            caption={scope === "project" && snapshot.context.projectKey
-              ? `${copy.currentProject}: ${snapshot.context.projectLabel || snapshot.context.projectKey}`
-              : copy.count(scoped.length)}
-            action={
-              <button type="button" className="oe-icon-btn" disabled={busy} title={copy.refresh} aria-label={copy.refresh} onClick={() => void load()}>
-                <Icon name="refresh" />
-              </button>
-            }
-            flush
-          >
-            <Row
-              plain
-              title={copy.scope}
-              control={
-                <Segmented
-                  label={copy.scope}
-                  value={scope}
+              listed.map((entry) => (
+                <button
+                  key={entry.id}
+                  type="button"
+                  role="listitem"
+                  className="oe-entry"
+                  data-active={record?.id === entry.id ? "true" : undefined}
+                  aria-current={record?.id === entry.id ? "true" : undefined}
                   disabled={busy}
-                  options={SCOPES.map((level) => ({
-                    value: level,
-                    label: available[level] ? copy[level] : `${copy[level]} · ${copy.noProject}`,
-                  }))}
-                  onChange={(value) => {
-                    if (!available[value]) return;
-                    setScope(value);
-                    setDraft(EMPTY_DRAFT);
-                    setDeleting(null);
-                    setQuery("");
-                  }}
-                />
-              }
-            />
+                  onClick={() => openRecord(entry)}
+                >
+                  <span className="oe-entry-head">
+                    <span className="oe-entry-title">{entry.title || copy.untitled}</span>
+                    <Badge tone={entry.source === "ai" ? "accent" : "neutral"}>
+                      {entry.source === "ai" ? copy.ai : copy.manual}
+                    </Badge>
+                  </span>
+                  <span className="oe-entry-body">{entry.content}</span>
+                  <span className="oe-entry-meta">{copy.updated(formatDate(entry.updatedAt))}</span>
+                </button>
+              ))
+            )}
+          </div>
 
-            {/* Two panes: the list and the editor keep their own scroll, so a
-                long list cannot push the form out of reach. */}
-            <div className="oe-split">
-              <div className="oe-pane oe-pane-list">
-                <label className="oe-search">
-                  <Icon name="search" />
-                  <input
-                    type="search"
-                    value={query}
-                    disabled={busy}
-                    placeholder={copy.search}
-                    aria-label={copy.search}
-                    onChange={(event) => setQuery(event.target.value)}
-                  />
-                </label>
-                {filtered.length === 0 ? (
-                  <Empty icon="brain">{scoped.length ? copy.noResults : copy.empty}</Empty>
-                ) : (
-                  <ul className="oe-list">
-                    {filtered.map((entry) => (
-                      <li key={entry.id} className="oe-entry" data-active={draft.id === entry.id ? "true" : undefined}>
-                        <button type="button" className="oe-entry-main" disabled={busy} onClick={() => startEdit(entry)}>
-                          {entry.title ? <span className="oe-entry-title">{entry.title}</span> : null}
-                          <span className="oe-entry-body">{entry.content}</span>
-                        </button>
-                        <div className="oe-entry-meta">
-                          <Badge tone={entry.source === "ai" ? "accent" : "neutral"}>
-                            {entry.source === "ai" ? copy.ai : copy.manual}
-                          </Badge>
-                          <span>{copy.revision(entry.revision)}</span>
-                          <div className="oe-entry-actions" style={{ marginLeft: "auto" }}>
-                            <button type="button" className="oe-icon-btn" title={copy.edit} aria-label={copy.edit} disabled={busy} onClick={() => startEdit(entry)}>
-                              <Icon name="pencil" />
-                            </button>
-                            <button
-                              type="button"
-                              className="oe-icon-btn is-danger"
-                              title={copy.remove}
-                              aria-label={copy.remove}
-                              disabled={busy}
-                              onClick={() => setDeleting(entry.id)}
-                            >
-                              <Icon name="trash" />
-                            </button>
-                          </div>
-                        </div>
-                        {deleting === entry.id ? (
-                          <div className="oe-entry-confirm" role="group" aria-label={copy.confirmDelete}>
-                            <p>{copy.confirmDelete}</p>
-                            <div className="oe-editor-actions">
-                              <button
-                                className="oe-btn oe-btn-secondary"
-                                type="button"
-                                disabled={busy}
-                                onClick={() => void mutate("memory.delete", { context: snapshot.context, scope, id: entry.id, expectedRevision: entry.revision }, "deleted", true)}
-                                style={{ color: "var(--oe-error)" }}
-                              >
-                                {copy.confirm}
-                              </button>
-                              <button type="button" className="oe-btn oe-btn-ghost" disabled={busy} onClick={() => setDeleting(null)}>
-                                {copy.cancel}
-                              </button>
-                            </div>
-                          </div>
-                        ) : null}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-
-              <form className="oe-pane oe-pane-editor" onSubmit={saveDraft}>
+          <div className="oe-pane oe-pane-detail">
+            {draft ? (
+              <form className="oe-detail-form" onSubmit={saveDraft}>
                 <Field label={copy.titleLabel} htmlFor="memory-title" hint={copy.titleHint}>
                   <input
                     id="memory-title"
@@ -413,7 +472,7 @@ export function MemoryPanel({ bridge, disabled = false, locale: panelLocale, onP
                     id="memory-content"
                     ref={editor}
                     className="oe-textarea"
-                    rows={6}
+                    rows={8}
                     value={draft.content}
                     maxLength={maxChars}
                     disabled={busy || !available[scope]}
@@ -421,20 +480,74 @@ export function MemoryPanel({ bridge, disabled = false, locale: panelLocale, onP
                   />
                 </Field>
                 <div className="oe-editor-actions">
-                  {draft.id ? (
-                    <button type="button" className="oe-btn oe-btn-ghost" disabled={busy} onClick={() => setDraft(EMPTY_DRAFT)}>
-                      {copy.cancel}
-                    </button>
-                  ) : null}
+                  <button type="button" className="oe-btn oe-btn-ghost" disabled={busy} onClick={() => setDraft(null)}>
+                    {copy.cancel}
+                  </button>
                   <button className="oe-btn oe-btn-primary" type="submit" disabled={busy || !valid || !available[scope]}>
                     {saving ? copy.saving : draft.id ? copy.update : copy.add}
                   </button>
                 </div>
               </form>
-            </div>
-          </Card>
-        </>
-      ) : null}
+            ) : record ? (
+              <article className="oe-detail">
+                <header className="oe-detail-head">
+                  <h4 className="oe-detail-title">{record.title || copy.untitled}</h4>
+                  <div className="oe-detail-actions">
+                    <button
+                      type="button"
+                      className="oe-icon-btn"
+                      title={copy.edit}
+                      aria-label={copy.edit}
+                      disabled={busy}
+                      onClick={() => startEdit(record)}
+                    >
+                      <Icon name="pencil" />
+                    </button>
+                    <button
+                      type="button"
+                      className="oe-icon-btn is-danger"
+                      title={copy.remove}
+                      aria-label={copy.remove}
+                      disabled={busy}
+                      onClick={() => setDeleting(true)}
+                    >
+                      <Icon name="trash" />
+                    </button>
+                  </div>
+                </header>
+                <p className="oe-detail-body">{record.content}</p>
+                <footer className="oe-detail-meta">
+                  <Badge tone={record.source === "ai" ? "accent" : "neutral"}>
+                    {record.source === "ai" ? copy.ai : copy.manual}
+                  </Badge>
+                  <span>{copy.revision(record.revision)}</span>
+                  <span>{copy.updated(formatDate(record.updatedAt))}</span>
+                </footer>
+                {deleting ? (
+                  <div className="oe-entry-confirm" role="group" aria-label={copy.confirmDelete}>
+                    <p>{copy.confirmDelete}</p>
+                    <div className="oe-editor-actions">
+                      <button type="button" className="oe-btn oe-btn-ghost" disabled={busy} onClick={() => setDeleting(false)}>
+                        {copy.cancel}
+                      </button>
+                      <button
+                        type="button"
+                        className="oe-btn oe-btn-danger"
+                        disabled={busy}
+                        onClick={() => void removeRecord(record)}
+                      >
+                        {copy.confirm}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+              </article>
+            ) : (
+              <Empty icon="book">{copy.selectHint}</Empty>
+            )}
+          </div>
+        </div>
+      </section>
     </div>
   );
 }
