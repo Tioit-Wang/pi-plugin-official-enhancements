@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.15.0 — 2026-12-09
+## 0.14.1 — 2026-12-09
 
 - Choose the model compaction uses. The memory page gains **Compaction model**:
   follow the conversation (the default, unchanged behaviour) or pin one. A pinned
@@ -24,8 +24,14 @@
   and `memory.settings` now also return the model list, so the picker survives a
   switch being flipped.
 - Tests: the configured ceiling, the 80% target derived from it, a partial limits
-  patch keeping the rest, a ceiling below usage, a threshold under its floor, and
-  a pinned model reaching the provider.
+  patch keeping the rest, a ceiling below usage, a threshold under its floor, a
+  hand-edited file with an unusable number, and a pinned model reaching the
+  provider.
+- Reading is more forgiving than writing: a file someone edited by hand opens even
+  with a threshold this build cannot use (below its floor, not a whole number) —
+  that one key falls back to the shipping value instead of failing the whole
+  document — and a per-memory limit larger than its level's total is clamped on
+  read and refused when it is written.
 
 ## 0.14.0 — 2026-12-09
 

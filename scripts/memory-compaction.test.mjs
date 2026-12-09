@@ -369,3 +369,49 @@ test("a threshold under its floor is refused, and a partial patch keeps the rest
   assert.equal(state.settings.limits.userContentChars, 500, "the keys a patch does not name survive");
   assert.equal(state.limits.minimums.userEntries, 5, "the page is told the floor it must respect");
 });
+
+test("a hand-edited document opens with the limits this build can honour", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "oe-limits-read-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  // Written by hand, not by the plugin: one threshold below its floor, one that is
+  // not a whole number, and a per-memory limit larger than its level's total. The
+  // page refuses to write any of these, so opening one must not be the failure.
+  await writeFile(join(directory, "memory.v1.json"), JSON.stringify({
+    schemaVersion: 3,
+    settings: {
+      enabled: true,
+      userEnabled: true,
+      projectEnabled: true,
+      aiReadEnabled: true,
+      aiWriteEnabled: true,
+      limits: { userEntries: 2, projectTotalChars: 1000.5, userContentChars: 5000 },
+    },
+    entries: [{
+      id: "kept", scope: "user", owner: "local-user", title: "", content: "Still readable.",
+      revision: 1, source: "manual", createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z", validUntil: null, supersededBy: null,
+    }],
+  }), "utf8");
+  const service = createMemoryService({
+    plugin: { getDataPath: async () => directory },
+    session: { getActive: async () => ({ sessionId: "s-one", projectPath: "/projects/one" }) },
+    workspace: { get: async () => ({ path: "/projects/one", projectId: "p-one", name: "One" }) },
+  });
+  t.after(() => service.dispose());
+  const state = await service.state();
+  assert.equal(state.entries[0].content, "Still readable.", "the entries beside an unusable number still open");
+  assert.equal(state.settings.limits.userEntries, 50, "a below-floor number falls back to the shipping default");
+  assert.equal(state.settings.limits.projectTotalChars, 32768, "so does a fractional one");
+  assert.equal(state.settings.limits.userContentChars, 4000, "a per-memory limit above its total is clamped to it");
+});
+
+test("the page cannot make one memory longer than its level's total", async (t) => {
+  const f = await fixture(t);
+  await rejectsCode(
+    f.service.updateSettings({ limits: { userTotalChars: 1000, userContentChars: 1200 } }),
+    "MEMORY_INVALID_INPUT",
+  );
+  const state = await f.service.state();
+  assert.equal(state.settings.limits.userContentChars, 500, "the refused pair changed nothing");
+  assert.equal(state.settings.limits.userTotalChars, 4000);
+});

@@ -451,6 +451,14 @@ function createMemoryService(api, options = {}) {
       // document's own budget has to survive the merge.
       const merged = { ...data.settings, ...partial };
       if (partial.limits) merged.limits = { ...data.settings.limits, ...partial.limits };
+      // One memory can never be longer than its level's total. Reading clamps that
+      // contradiction away, so it has to be refused here or it would be accepted
+      // and silently rewritten.
+      for (const level of ["user", "project"]) {
+        if (merged.limits[`${level}ContentChars`] > merged.limits[`${level}TotalChars`]) {
+          fail("INVALID_INPUT", "A per-memory limit cannot be larger than its level's total limit.");
+        }
+      }
       const settings = settingsFrom(merged);
       assertUsageWithinLimits(data.entries, settings.limits);
       data.settings = settings;

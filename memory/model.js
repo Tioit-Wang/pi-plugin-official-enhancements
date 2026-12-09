@@ -184,13 +184,25 @@ function limitsFrom(settings) {
 }
 
 /** A settings block with every key present, merged from the document or defaults. */
+/**
+ * A settings block with every key present, merged from the document or defaults.
+ *
+ * Reading is deliberately more forgiving than writing. `updateSettings` refuses a
+ * threshold under its floor, but a file someone edited by hand should still open:
+ * a limit this build cannot use — below the floor, not a whole number — falls back
+ * to the shipped value for that key, exactly as a missing key does. The one
+ * contradiction that cannot be read two ways, a per-memory limit larger than its
+ * level's total, is clamped here and refused where it is written.
+ */
 function settingsFrom(raw) {
-  settingsPatch(raw);
+  fields(raw, Object.keys(DEFAULTS));
+  const { limits: storedLimits, ...switches } = raw;
+  settingsPatch(switches);
+  if (storedLimits !== undefined) fields(storedLimits, LIMIT_KEYS);
   const limits = limitsFrom(raw);
-  if (limits.userContentChars > limits.userTotalChars || limits.projectContentChars > limits.projectTotalChars) {
-    fail("INVALID_INPUT", "One memory cannot be longer than its level's total limit.");
-  }
-  return { ...DEFAULTS, ...raw, limits };
+  limits.userContentChars = Math.min(limits.userContentChars, limits.userTotalChars);
+  limits.projectContentChars = Math.min(limits.projectContentChars, limits.projectTotalChars);
+  return { ...DEFAULTS, ...switches, limits };
 }
 
 /** Per-level limits, so a user entry cannot consume a project entry's budget. */

@@ -121,6 +121,11 @@ test("panel management and the declared agent tool share durable memory through 
     });
     assert.equal(written.ok, true);
   }
+  const pinned = await plugin.onPanelInvoke("memory.settings", { partial: { limits: { userEntries: 12 } } });
+  assert.equal(pinned.settings.limits.userEntries, 12, "a threshold set from the page round-trips");
+  assert.equal(pinned.settings.limits.userTotalChars, 4000, "and leaves the others alone");
+  assert.equal(pinned.models.length, 2, "the page is handed the models its picker lists");
+  assert.equal(pinned.limits.minimums.userEntries, 5, "and the floors it must respect");
   // 3,500 + 483 leaves the level exactly one short of its 4,000-character
   // ceiling, so the next write is the one that reaches it from the panel.
   assert.equal((await plugin.onPanelInvoke("memory.save", {
