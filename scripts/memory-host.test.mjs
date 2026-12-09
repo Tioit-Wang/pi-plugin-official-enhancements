@@ -60,6 +60,11 @@ test("panel management and the declared agent tool share durable memory through 
   assert.match(descriptor.description, /Recall before you act/, "the guidance says when to recall");
   assert.ok(manifest.permissions.includes("agent.tool.register"));
   assert.ok(manifest.permissions.includes("agent.prompt.inject"), "the skill catalog needs its grant");
+  assert.ok(
+    manifest.permissions.includes("agent.extension"),
+    "the resident policy is an agent extension, not a skill catalog line",
+  );
+  assert.deepEqual(manifest.contributes.agentExtensions, ["agent/memory-policy.mjs"]);
   assert.deepEqual(manifest.contributes.skills, ["skills/memory.md"]);
   const ctx = { sessionId: "session-1", mode: "agent" };
   const initial = await plugin.onPanelInvoke("memory.state");
@@ -74,6 +79,10 @@ test("panel management and the declared agent tool share durable memory through 
   state = await plugin.onPanelInvoke("memory.settings", { partial: { enabled: true, aiWriteEnabled: true } });
   assert.equal(state.toolAvailable, true);
   assert.equal((await execute({ action: "recall", query: "pnpm" }, ctx)).memories[0].content, "Use pnpm.");
+  // The agent extension runs in the sidecar and cannot see these settings, so the
+  // panel's switch is republished where it reads it — before the answer returns.
+  const policyState = JSON.parse(await readFile(join(directory, "memory-policy.json"), "utf8"));
+  assert.equal(policyState.enabled, true, "the memory switch is published for the extension");
   // An assistant write at user level lands in the panel's list immediately.
   const written = await execute({ action: "save", scope: "user", content: "Prefer short answers." }, ctx);
   assert.equal(written.memory.scope, "user");
@@ -97,7 +106,7 @@ test("panel management and the declared agent tool share durable memory through 
   // still lands. One completion, on the compression prompt, through the panel.
   modelList = [{ key: "acme/model", label: "Model", supportsReasoning: false, thinkingLevels: [] }];
   const filled = await plugin.onPanelInvoke("memory.state");
-  for (let index = 0; index < 8; index += 1) {
+  for (let index = 0; index < 7; index += 1) {
     const written = await plugin.onPanelInvoke("memory.save", {
       context: filled.context,
       scope: "user",
@@ -105,6 +114,13 @@ test("panel management and the declared agent tool share durable memory through 
     });
     assert.equal(written.ok, true);
   }
+  // 3,500 + 483 leaves the level exactly one short of its 4,000-character
+  // ceiling, so the next write is the one that reaches it from the panel.
+  assert.equal((await plugin.onPanelInvoke("memory.save", {
+    context: filled.context,
+    scope: "user",
+    content: "8".repeat(483),
+  })).ok, true);
   const compacted = await plugin.onPanelInvoke("memory.save", {
     context: filled.context,
     scope: "user",

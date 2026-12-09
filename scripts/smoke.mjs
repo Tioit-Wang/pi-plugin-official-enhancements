@@ -9,12 +9,18 @@
 
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pluginRoot = join(here, "..");
-
+// The plugin's private data directory is the host's to choose, so the fake host
+// gives it a real one — outside the checkout, because publishing the memory
+// switch writes a file there and a smoke run must not litter the working tree.
+const pluginData = mkdtempSync(join(tmpdir(), "oe-smoke-"));
+process.on("exit", () => rmSync(pluginData, { recursive: true, force: true }));
 /** Stored settings start empty: the defaults live in the plugin, not the host. */
 const stored = {};
 const completions = [];
@@ -125,7 +131,7 @@ globalThis.pi = {
   plugin: {
     getSettings: async () => ({ ...stored }),
     setSettings: async (partial) => Object.assign(stored, partial),
-    getDataPath: async () => pluginRoot,
+    getDataPath: async () => pluginData,
   },
   models: {
     list: async () => models.filter((model) => model.key !== "acme/gone"),

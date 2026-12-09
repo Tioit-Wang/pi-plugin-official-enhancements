@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.14.0 — 2026-12-09
+
+- Put a resident memory policy in the system prompt. `contributes.agentExtensions`
+  adds `agent/memory-policy.mjs`, an agent extension the host runs in the Agent
+  sidecar and calls in `before_agent_start`, which appends the paragraph
+  `agent/memory-policy.md` (generated from `memory/prompts.js`) whenever the
+  **Use memory** switch is on. The switch reaches the sidecar as one small file in
+  the plugin's data directory, republished by the plugin process on every load and
+  on every panel change; a missing or unreadable file means "no policy", so
+  turning memory off withdraws the paragraph instead of leaving a stale one. No
+  memory content is read or injected — recall stays the only path by which stored
+  text reaches the model. This needs the new `agent.extension` grant, which the
+  host accepts from local and development installs only, and raises
+  `engines.piDesktop` to `>=0.25.0-beta.2`.
+- Compact a level when a write reaches its ceiling, not only when it overflows it.
+  The trigger is the projected total and entry count before the write lands
+  (`>=`, per the level's hard limit), an update is charged for the length it
+  replaces rather than for the whole new body, and the target is 80% of the
+  ceiling — one maximum-length entry fits afterwards without compacting again.
+  The waiting write now travels to the model with the stored entries, so a
+  compaction can drop what the new fact supersedes; the waiting entry itself is
+  still committed verbatim by the ordinary write path, so it cannot be
+  paraphrased away.
+- Take the model call out of the write queue. A compaction is planned in a short
+  turn of the commit queue, asked with no queue or lock held, then committed in a
+  second short turn that re-reads the level, refuses if its fingerprint moved
+  (`MEMORY_CONFLICT`), re-checks the session and project (`MEMORY_CONTEXT_CHANGED`),
+  and publishes through the same temp-file, `fsync`, `rename` path as any other
+  write. A recall, a panel refresh, or a write to the other level no longer waits
+  for a completion; writes to the same level still serialize behind it.
+- Separate the failure codes: `MEMORY_COMPACTION_FAILED` when no model could be
+  asked (none available, rate limited, provider error), `MEMORY_COMPACTION_INVALID`
+  when the answer is unusable, and `MEMORY_CAPACITY` when a well-formed answer
+  freed no room. Compaction reserves two of the host's eight completions a minute
+  so suggestions, titles, or prompt enhancement cannot starve it.
+- Fix: an update could push a level past its character ceiling. Saves were
+  checked against `totalChars`; edits were not, so a level could be walked past
+  the same limit one rewrite at a time.
+- Fix: the per-level entry cap counted retired rows, so a compaction at the entry
+  ceiling could become unwritable — it adds rows while retiring others. The cap now
+  counts active entries, and the document as a whole is bounded by
+  `MAX_STORED_ENTRIES` (four rewrites of both levels) and the 4 MiB file limit.
+  A document that reaches that row ceiling drops its oldest retired rows of the
+  level being compacted (`HISTORY_ROW_BUDGET`), because otherwise a store that had
+  merely been compacted often enough would become permanently unwritable —
+  including unable to compact again. Active entries are never pruned.
+- Tests: `scripts/memory-compaction.test.mjs` covers the projection, the 80%
+  target, an update crossing the ceiling, level isolation, a commit refused after
+  the project moved, a cancelled compaction, the fingerprint, and the policy
+  extension with and without the switch. 48 tests across the memory suites.
+
 ## 0.13.0 — 2026-12-09
 
 - Compact a memory level instead of refusing the write that overflows it. When a

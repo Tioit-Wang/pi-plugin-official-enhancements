@@ -166,44 +166,119 @@ promoted to a system role, evaluated, or rendered as HTML. Tool guidance explain
 that current user instructions override stored facts. Model selection and writing
 quality remain model dependent.
 
-### Compaction when a level is full
+### Compaction at a level's ceiling
 
-Capacity is a budget, not a wall. When `change()` would refuse a create with
-`MEMORY_CAPACITY`, `writeWithCompression` asks the injected compactor — a
-`pi.agent.complete` call made by `main.js` — to rewrite that level smaller:
+Capacity is a budget, not a wall. `memory/compaction.js` decides what a level is
+aimed at and what may be committed; `service.js` decides when to spend a
+completion. The trigger is a *projection*, computed before the write lands:
 
-- the request carries the level's active entries, the remaining character budget
-  (`limit.totalChars - incoming`), and `maxEntries - 1`, one slot reserved for the
-  write that triggered it;
-- the answer must be a JSON list of `{title, content}`; every item is validated
-  with the same `contentText`/`titleText` rules as a normal entry, must fit the
-  budget and the entry cap, and the result is refused unless it actually frees
-  room;
-- the level's previous rows are retired (`validUntil` set, rows kept on disk), and
-  the replacements are inserted as `source: ai`;
-- the original write is then retried exactly once. A compaction that fails, is
-  empty, is oversized, or is unusable leaves the store untouched and re-throws the
-  original capacity error.
+```
+projectedTotal   = currentTotal   - replacedLength + incomingLength
+projectedEntries = currentEntries + (update ? 0 : 1)
+exceeds          = projectedTotal >= limit.totalChars || projectedEntries >= limit.entries
+```
 
-Compaction costs one completion, so it is limited to one attempt per rolling
-minute and never recurses: a second capacity failure is reported, not re-compacted.
-Both levels and both writers (the panel and the assistant) take the same path.
+An update — `id` with `expectedRevision` — gives its old length back before the
+new one is charged, so editing a 400-character entry into a 500-character one
+costs 100 characters, not 500, and an update that would cross the ceiling is
+compacted before it is applied (it used to skip the check entirely). A single
+entry longer than the level's per-entry limit is refused as `MEMORY_INVALID_INPUT`
+before any completion is spent: no compaction can make one entry legal.
+
+The target is 80% of the ceiling. That number is derived, not chosen: one entry
+may be 500 characters at user level and 2,000 at project level — 12.5% and 6.1%
+of the ceiling — so a level compacted to 80% always has room for one
+maximum-length write without compacting again.
+
+One compaction, three phases, two queues:
+
+1. **plan** — a short turn of the commit queue reads the document, computes the
+   projection, and either applies the write (it fits) or snapshots the level
+   with a fingerprint (`sha256` of `id:revision:updatedAt` over its active rows)
+   and releases the queue.
+2. **ask** — `options.compress` (in `main.js`, a `pi.agent.complete` call) runs
+   with no queue and no lock held. The request carries `scope`, `budget`
+   (`targetTotalLength`), `maxEntries`, the level's `{id, title, content,
+   revision}` rows, and `pendingWrite` — the entry that is waiting. It never
+   carries the other level.
+3. **commit** — a second short turn re-reads the document, refuses if the
+   fingerprint moved (`MEMORY_CONFLICT`), re-checks the session and project
+   (`MEMORY_CONTEXT_CHANGED`), validates the answer, retires the level's active
+   rows (`validUntil` set, rows kept on disk), inserts the replacements as
+   `source: ai`, then applies the original write to the compacted level. The row an
+   update names is the one exception: it is never retired, because `change()` would
+   still find it by id, rewrite it, and leave it inactive — a success that put the
+   new text nowhere recall could see. The file is published by the same temp-file,
+   `fsync`, `rename` path as any other write, so a failed commit leaves the
+   previous snapshot in place.
+
+The waiting entry is never part of the answer. The model is told not to restate
+it, and the service drops any replacement whose text equals it: the user's own
+wording is committed verbatim by the ordinary write path, which is the only way
+this plugin can promise that a compaction cannot paraphrase away the fact that
+started it. What the model is asked for is the *subtraction*: drop what the new
+fact supersedes or duplicates.
+
+A projection is a rule about the level, not about one write, so the plan step asks
+the writer itself (on a copy) before it buys a completion: a save of text that is
+already stored resolves to that entry and changes nothing, and a compaction must
+not be able to turn a no-op into an error or into a pointless rewrite.
+
+Validation (`validateCompactionResult`) runs on every answer, because a model's
+output is untrusted twice over — malformed JSON and plausible prose:
+
+- the answer must be a list of `{title, content}` objects; titles at most 200
+  characters, content within the level's per-entry limit, no null bytes;
+- exact duplicates are folded into one entry, and an entry equal to the waiting
+  write is dropped;
+- at least one entry must survive;
+- the result may not exceed the level's ceiling (entries or characters);
+- it must actually free room — fewer characters, or fewer entries. A well-formed
+  answer that frees nothing is reported as `MEMORY_CAPACITY`, not written.
+
+Error codes distinguish the three ways this can fail: `MEMORY_COMPACTION_FAILED`
+(no model, rate limited, provider error), `MEMORY_COMPACTION_INVALID` (unusable
+answer, or nothing left to store), `MEMORY_CAPACITY` (still full afterwards), plus
+`MEMORY_CONFLICT` and `MEMORY_CONTEXT_CHANGED` from the commit checks.
+Compaction costs a completion, so it is limited to two per rolling minute, never
+recurses (a second capacity failure is reported, not re-compacted), and both
+levels and both writers — the panel and the assistant — take the same path.
+
+The per-level *entry* ceiling counts active rows only. Retired rows are history:
+deleting them would break the `validUntil`/`supersededBy` trail the panel shows,
+and a compaction adds rows while retiring others, so counting history against the
+level budget would make the ceiling reachable but never recoverable. The document
+as a whole is bounded by `MAX_STORED_ENTRIES` (four rewrites of both levels) and
+by the 4 MiB file limit.
 
 ### What the model is told
 
-The fixed guidance lives in `memory/prompts.js` and ships with the plugin
-version, so it changes only when the behaviour changes. Three surfaces read it:
+The fixed text lives in `memory/prompts.js` and ships with the plugin version, so
+it changes only when the behaviour changes. Four surfaces read it:
 
 | Surface | Reaches | When |
 |---|---|---|
-| the `memory` tool's runtime description | every provider request (tool block) | always, no extra grant |
-| `skills/memory.md` (generated by `build.mjs`) | the system prompt's skill catalog, body on demand | when `agent.prompt.inject` is granted |
-| `MEMORY_COMPRESSION_PROMPT` | the compaction request | only when a level is full |
+| `MEMORY_POLICY` → `agent/memory-policy.md` | the system prompt, appended in `before_agent_start` by the agent extension | while **Use memory** is on |
+| `MEMORY_GUIDANCE` | the `memory` tool's runtime description, i.e. every provider request's tool block | whenever the tool is registered |
+| `MEMORY_SKILL_DESCRIPTION` / `_BODY` → `skills/memory.md` | the system prompt's skill catalog, body on demand through `Skill` | when `agent.prompt.inject` is granted |
+| `MEMORY_COMPRESSION_PROMPT` | the compaction request | only at a level's ceiling |
 
-The tool description is what guarantees the guidance is present; a plugin cannot
-append arbitrary text to the system prompt otherwise (the host offers only the
-skill catalog, which is `agent.prompt.inject`, or an agent extension, which the
-host restricts to local and development plugins).
+The resident paragraph is the only one that is a *system prompt* contribution,
+and it exists because the host has two prompt channels and no third:
+`contributes.skills` — a catalog line indexed once when the plugin loads, so it
+cannot follow a switch the user flips afterwards — and `contributes.agentExtensions`,
+a trusted module in the Agent sidecar whose `before_agent_start` handler may
+return a replacement prompt on every turn. The plugin uses both: the skill is the
+readable document, the extension is the resident policy.
+
+The extension cannot see this process's settings, so `main.js` publishes the
+switch as `memory-policy.json` in the plugin's data directory — after every
+`memory.settings` call and on every load. The extension reads it per turn and
+answers "no policy" for a missing, truncated, or unparseable file, so a stale
+paragraph cannot outlive the setting that produced it and the failure mode is
+"no contribution" rather than "wrong contribution". Nothing in the paragraph is
+derived from stored memories; recall exists so untrusted text arrives as a tool
+result, and a memory quoted in the system prompt would defeat that boundary.
 
 Moving a project folder, or opening one folder through a path spelling that
 normalization cannot collapse (a symlink, a different drive mapping), produces a
@@ -229,7 +304,7 @@ to reason about.
 Run from the request worktree using the existing PI toolchain/dependencies:
 
 ```bash
-node --test --test-timeout=60000 scripts/memory.test.mjs scripts/memory-host.test.mjs
+node --test --test-timeout=60000 scripts/memory.test.mjs scripts/memory-host.test.mjs scripts/memory-compaction.test.mjs
 node --test --test-timeout=60000 scripts/memory-ui.test.mjs
 node scripts/smoke.mjs
 node build.mjs

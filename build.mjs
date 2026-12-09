@@ -114,6 +114,30 @@ function emitSkill() {
 const view = await buildView();
 const stylesheet = emitStylesheet();
 const skill = emitSkill();
+/**
+ * The paragraph the agent sidecar appends to the system prompt.
+ *
+ * `agent/memory-policy.mjs` is the extension the host loads; it reads this file
+ * next to itself rather than importing `memory/prompts.js`, because the sidecar
+ * loads extensions as ES modules and the prompt module is CommonJS. The policy
+ * is one fixed document, so a stale copy can only mean a stale build — which the
+ * build refuses to produce: an empty policy is a failure, not a silent omission.
+ */
+function emitPolicy() {
+  const { MEMORY_POLICY } = require("./memory/prompts.js");
+  const policy = String(MEMORY_POLICY ?? "").trim();
+  if (!policy) throw new Error("memory/prompts.js has no policy");
+  if (policy.length > 8 * 1024) {
+    throw new Error(`the memory policy is ${policy.length} characters; a system prompt paragraph must stay small`);
+  }
+  mkdirSync(join(here, "agent"), { recursive: true });
+  writeFileSync(join(here, "agent/memory-policy.md"), `${policy}\n`, "utf8");
+  return { bytes: policy.length + 1, file: "agent/memory-policy.md" };
+}
+const policy = emitPolicy();
+
+
 console.log(`${stylesheet.file}  ${(stylesheet.bytes / 1024).toFixed(1)} KB`);
 console.log(`${view.file}  ${(view.bytes / 1024).toFixed(1)} KB`);
 console.log(`${skill.file}  ${(skill.bytes / 1024).toFixed(1)} KB`);
+console.log(`${policy.file}  ${(policy.bytes / 1024).toFixed(1)} KB`);

@@ -167,7 +167,7 @@ history. Manual management works even while AI memory is off.
 
 | Level | Visibility | Written by |
 |---|---|---|
-| User | All projects and sessions in the same local PI profile | The user only; the assistant may propose an entry |
+| User | All projects and sessions in the same local PI profile | The user or the assistant (an assistant write is in force at once) |
 | Project | One project folder, matched exactly as the sidebar groups projects | The user or the assistant |
 
 There is no session level. Mid-task context already lives in the transcript, so
@@ -242,14 +242,18 @@ entries per profile, and 2,000 characters per project entry / 32 KB and 100
 entries per project. A recall returns at most 20 entries / 6,000 characters
 (10 by default), and AI update/delete requires the last recalled revision.
 
-When a write would exceed a level's character or entry budget, the plugin does
-not simply refuse it: it asks the model to compact the entries that level already
-holds into fewer, shorter entries, retires the originals (they keep their
-`validUntil` and stay on disk as history), and retries the write once. A
-compaction that would free nothing, exceed the budget it was given, or return
-something the store cannot validate is discarded, and the original capacity
-error reaches the caller instead. One compaction per write, one completion per
-minute, and no recursion.
+When a write would reach a level's character or entry ceiling — not only cross
+it — the plugin does not refuse it: it asks the model to compact what that level
+already holds, retires the originals (they keep their `validUntil` and stay on
+disk as history), and then applies the write. The request carries both the stored
+entries and the entry that is waiting, so the model can drop what the new fact
+supersedes; the waiting entry itself is never rewritten, because it is stored
+verbatim afterwards. The target is 80% of the ceiling, which leaves room for one
+maximum-length entry without compacting again. One level is never compacted into
+the other, an update is charged only for the length it replaces, and a result
+that frees nothing, exceeds the ceiling, or cannot be validated is discarded —
+the level and the caller's error are left exactly as they were. Two completions
+per minute at most, one compaction per write, and no recursion.
 
 Unloading or disabling the plugin stops tool access; reloading
 preserves data. Uninstall follows the host's normal plugin-private-data cleanup
@@ -268,13 +272,26 @@ shape is how records get lost.
 ### What the model is told
 
 Memory guidance is fixed text that ships with the plugin version, in
-`memory/prompts.js`. Three surfaces carry it: the `memory` tool's runtime
-description (every request includes it, so the guidance is always in front of the
-model), a skill document generated from the same module (`skills/memory.md`,
-declared in `contributes.skills`), whose catalog line the host places in the
-system prompt once `agent.prompt.inject` is granted, and the compaction prompt
-sent when a level is full. Editing one module updates all three; the build fails
-if the skill description would exceed the host's 240-character cap.
+`memory/prompts.js`. Four surfaces carry it:
+
+| Surface | Reaches | When |
+|---|---|---|
+| the resident policy (`agent/memory-policy.md`, appended by the agent extension) | the system prompt, before every turn's first request | while **Use memory** is on |
+| the `memory` tool's runtime description | every provider request (tool block) | whenever the tool is registered |
+| `skills/memory.md` (generated) | the skill catalog, body on demand | when `agent.prompt.inject` is granted |
+| the compaction prompt | the compaction request | only when a level is at its ceiling |
+
+The resident paragraph is the one that shapes behaviour before the assistant
+decides anything. It is appended by `agent/memory-policy.mjs`, an agent extension
+the host runs inside the Agent sidecar and calls in `before_agent_start`; the
+switch reaches that sidecar as one small file in the plugin's data directory,
+which the plugin process rewrites whenever the switch changes. A missing or
+unreadable file means "off", so turning memory off withdraws the paragraph
+instead of leaving a stale one. Nothing is generated from stored memories —
+recall exists so untrusted text arrives as a tool result, and no memory content
+is ever placed in the system prompt. The build emits both generated documents and
+fails if the skill description would exceed the host's 240-character cap or the
+policy grows past 8 KiB.
 
 For implementation analysis, sources, contracts, and acceptance scenarios, see
 [the memory design](docs/memory-design.md).
@@ -312,17 +329,18 @@ what is valid and the page renders the value that came back:
 | `composer.transform` | The **Enhance prompt** action |
 | `composer.suggest` | The one-line suggestion offered in the composer placeholder (medium risk) |
 | `session.read.all` | Read any live session (ADR 0339): the conversation's model, and the tail a suggestion is written from |
-| `agent.complete` | The suggestion, enhancement, titles, and the model test |
+| `agent.complete` | The suggestion, enhancement, titles, the model test, and memory compaction |
 | `session.autoTitle` | The bounded first-turn excerpt a title is written from, and the compare-and-set title write |
 | `agent.tool.register` | The host-bound memory tool; its backend enforces all memory switches and scopes |
 | `agent.prompt.inject` | Place the memory skill's catalog line in the system prompt (high risk; the body is read on demand) |
+| `agent.extension` | Append the resident memory policy to the system prompt from the Agent sidecar (high risk: the module is trusted code) |
 
-`session.read.all`, `agent.complete`, `session.autoTitle` and
-`agent.tool.register` are high risk and each requires an explicit grant;
-`composer.suggest` is medium risk and is confirmed at install, because a
-suggestion can put text into a draft the user may send. Bounded enhancement
-inputs and explicitly recalled memory entries are sent to the selected model.
-Memory storage itself stays local.
+`session.read.all`, `agent.complete`, `session.autoTitle`, `agent.tool.register`,
+`agent.prompt.inject` and `agent.extension` are high risk and each requires an
+explicit grant; `composer.suggest` is medium risk and is confirmed at install,
+because a suggestion can put text into a draft the user may send. Bounded
+enhancement inputs and explicitly recalled memory entries are sent to the
+selected model. Memory storage itself stays local.
 
 `session.read.all` is a separate grant from `session.read.own` and never widens
 it: an existing install keeps exactly the reach it was reviewed for. The plugin
@@ -332,9 +350,17 @@ suggestion silently produces nothing. `session.listMessages` is the only session
 API used; the plugin does not call `session.getLlmContext`, so it does not
 declare plain `session.read`, and it writes nothing back to a session.
 
-`engines.piDesktop` is `>=0.22.0-beta.4`, the first release carrying
-`session.read.all`; an older host rejects the manifest instead of installing a
-plugin whose read would be denied.
+`engines.piDesktop` is `>=0.25.0-beta.2`, the host this build was checked
+against: it carries `session.read.all`, `contributes.skills` and the
+`contributes.agentExtensions` hook the resident policy needs. An older host
+rejects the manifest instead of installing a plugin whose prompt contribution
+would be silently dropped.
+
+`agent.extension` is the one grant the host does not yet accept from a
+marketplace install (spec 07-plugins/16 §2.5), so this build is installed from a
+local folder or a development profile. Without the grant the plugin still loads:
+the paragraph is simply not appended, and the tool's own description carries the
+guidance.
 
 ## Development
 
@@ -347,7 +373,7 @@ node build.mjs               # copy the stylesheet, bundle the settings window
 node build.mjs               # bundle the settings window
 node --test --test-timeout=60000 scripts/build.test.mjs # generated page regression
 node scripts/smoke.mjs       # main.js contract against a fake host
-node --test --test-timeout=60000 scripts/memory.test.mjs scripts/memory-host.test.mjs
+node --test --test-timeout=60000 scripts/memory.test.mjs scripts/memory-host.test.mjs scripts/memory-compaction.test.mjs
 node --test --test-timeout=60000 scripts/enhancement-controls.test.mjs scripts/memory-ui.test.mjs
 node "$PI_DESKTOP_ROOT/packages/plugin-devkit/dist/cli.js" check .
 ```

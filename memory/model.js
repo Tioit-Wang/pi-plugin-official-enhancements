@@ -56,6 +56,19 @@ const LIMITS = Object.freeze({
   recallChars: 6000,
   fileBytes: 4 * 1024 * 1024,
 });
+
+/**
+ * How many rows one document may hold, retired history included.
+ *
+ * The per-level ceiling counts *active* entries, because that is what a user
+ * manages and what a compaction has to free. Retired rows are history: deleting
+ * them would break the `validUntil`/`supersededBy` trail the panel shows and the
+ * rollback it offers, and compaction adds rows while retiring others, so counting
+ * history against the level budget would make the ceiling reachable but never
+ * recoverable. History is still bounded — four rewrites of both levels — and the
+ * 4 MiB file limit is the real backstop.
+ */
+const MAX_STORED_ENTRIES = (LIMITS.userEntries + LIMITS.projectEntries) * 4;
 const DEFAULTS = Object.freeze({ enabled: false, userEnabled: true, projectEnabled: true, aiReadEnabled: true, aiWriteEnabled: false });
 
 function fail(code, message) {
@@ -189,7 +202,7 @@ function validateDocument(raw) {
     if (raw.schemaVersion !== 3) throw new Error("version");
     settingsPatch(raw.settings);
     if (Object.keys(raw.settings).length !== Object.keys(DEFAULTS).length) throw new Error("settings");
-    if (!Array.isArray(raw.entries) || raw.entries.length > LIMITS.userEntries + LIMITS.projectEntries) throw new Error("entries");
+    if (!Array.isArray(raw.entries) || raw.entries.length > MAX_STORED_ENTRIES) throw new Error("entries");
     const proposals = legacyProposals(raw);
     const ids = new Set();
     const counts = new Map();
@@ -206,9 +219,13 @@ function validateDocument(raw) {
       if (entry.validUntil !== null && entry.validUntil !== undefined && !Number.isFinite(Date.parse(entry.validUntil))) throw new Error("validUntil");
       if (entry.supersededBy !== null && entry.supersededBy !== undefined && !ids.has(entry.supersededBy) && !/^[a-zA-Z0-9-]{1,80}$/.test(entry.supersededBy)) throw new Error("supersededBy");
       ids.add(entry.id);
-      const key = JSON.stringify([entry.scope, entry.owner]);
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-      if (counts.get(key) > limitsFor(entry.scope).entries) throw new Error("capacity");
+      // Only an active row spends the level's entry budget; a retired one is the
+      // history a compaction leaves behind, and `MAX_STORED_ENTRIES` bounds it.
+      if (isActive(entry)) {
+        const key = JSON.stringify([entry.scope, entry.owner]);
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+        if (counts.get(key) > limitsFor(entry.scope).entries) throw new Error("capacity");
+      }
       entries.push(entry);
     }
     entries.push(...adoptProposals(proposals, entries, counts));
@@ -275,4 +292,4 @@ function recall(entries, context, settings, args) {
   };
 }
 
-module.exports = { SCOPES, LIMITS, DEFAULTS, fail, fields, settingsPatch, limitsFor, contentText, scopeOwner, visibleEntries, publicEntry, sameContext, isActive, validateDocument, recall, normalizeProjectPath, projectOwner };
+module.exports = { SCOPES, LIMITS, DEFAULTS, MAX_STORED_ENTRIES, fail, fields, settingsPatch, limitsFor, contentText, scopeOwner, visibleEntries, publicEntry, sameContext, isActive, validateDocument, recall, normalizeProjectPath, projectOwner };

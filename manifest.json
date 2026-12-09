@@ -2,16 +2,18 @@
   "schemaVersion": 1,
   "id": "pi.official-enhancements",
   "name": "Official Enhancements",
-  "version": "0.13.0",
-  "description": "Composer suggestions, prompt enhancement, session titles, and optional local memory at user and project levels, with manual management, independently controlled AI recall and writes, and supersession history instead of destructive edits.",
+  "version": "0.14.0",
+  "description": "Composer suggestions, prompt enhancement, session titles, and optional local memory at user and project levels, with a resident usage policy in the system prompt, independently controlled AI recall and writes, supersession history instead of destructive edits, and automatic compaction when a level reaches its ceiling.",
   "i18n": {
     "en": {
       "name": "Official Enhancements",
-      "description": "Next-message suggestions, prompt enhancement, session titles, and optional local memory."
+      "description": "Next-message suggestions, prompt enhancement, session titles, and optional local memory.",
+      "safetyNotes": "Reads the tail of the selected conversation to suggest the next message and to name sessions, and writes only inside the plugin's own data directory. Memory stays local. The optional memory policy is a fixed paragraph appended to the system prompt by an agent extension, which runs with the agent's own trust."
     },
     "zh-CN": {
       "name": "官方增强功能",
-      "description": "提供后续消息建议、提示词增强、自动会话标题和可选的本地记忆。"
+      "description": "提供后续消息建议、提示词增强、自动会话标题和可选的本地记忆。",
+      "safetyNotes": "仅读取所选会话的末尾内容用于生成后续消息建议与会话标题，写入范围限于插件自己的数据目录。记忆保存在本地。可选的记忆策略是由 Agent 扩展追加到系统提示词的固定段落，该扩展与 Agent 同权限运行。"
     }
   },
   "author": "PI-Desktop",
@@ -61,7 +63,8 @@
         "undoTitle": { "en": "Undo prompt enhancement", "zh-CN": "撤销提示词增强" }
       }
     ],
-    "skills": ["skills/memory.md"]
+    "skills": ["skills/memory.md"],
+    "agentExtensions": ["agent/memory-policy.mjs"]
   },
   "permissions": [
     "ui.panel",
@@ -72,10 +75,11 @@
     "session.autoTitle",
     "composer.suggest",
     "agent.tool.register",
-    "agent.prompt.inject"
+    "agent.prompt.inject",
+    "agent.extension"
   ],
   "engines": {
-    "piDesktop": ">=0.22.0-beta.4"
+    "piDesktop": ">=0.25.0-beta.2"
   },
   "activationEvents": ["onStartup", "onCommand:enhancements.openSettings"]
 }

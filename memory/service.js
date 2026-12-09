@@ -3,9 +3,12 @@
 const { randomUUID } = require("node:crypto");
 const { createStore } = require("./store.js");
 const {
-  SCOPES, fail, fields, settingsPatch, limitsFor, contentText, scopeOwner,
+  fail, fields, settingsPatch, limitsFor, contentText, scopeOwner,
   visibleEntries, publicEntry, sameContext, isActive, recall, normalizeProjectPath, projectOwner,
 } = require("./model.js");
+const {
+  compactionTarget, activeEntries, levelFingerprint, projection, pruneRetiredHistory, validateCompactionResult,
+} = require("./compaction.js");
 
 /** Normalizing the title gives a stable key for same-key supersession. */
 function normalizeKey(title) {
@@ -22,13 +25,23 @@ function titleText(value) {
 
 /**
  * @param api host API surface (`plugin`, `session`, `workspace`).
- * @param options.compress optional model-backed compactor: given a level's
- *   active entries and a character budget, return smaller replacements. Without
- *   it a full level refuses the write, which is what the unit tests exercise.
+ * @param options.compress optional model-backed compactor: given one level's
+ *   active entries, the write that is waiting, and the budget it must fit,
+ *   return the entries that may replace them. Without it a full level refuses
+ *   the write, which is what the unit tests exercise.
+ *
+ * Two queues, on purpose. `serial` is the commit queue: reading the document,
+ * applying a change and renaming the file happen inside it, so no two writes can
+ * ever interleave. `withLevel` is the slower queue in front of it: it holds one
+ * memory level while that level is being compacted, so a model call cannot block
+ * a recall, a panel refresh, or the other level, but also cannot have its own
+ * snapshot rewritten underneath it. Order is always level first, commit second;
+ * nothing inside `serial` asks for a level, so the two cannot deadlock.
  */
 function createMemoryService(api, options = {}) {
   const store = createStore(() => api.plugin.getDataPath());
   let tail = Promise.resolve();
+  const levelTails = new Map();
   let disposed = false;
 
   function check(signal) {
@@ -42,12 +55,44 @@ function createMemoryService(api, options = {}) {
     return result;
   }
 
+  /**
+   * Hold one level for the length of one operation.
+   *
+   * The key is the scope, not the scope and its owner: the two are always the
+   * same file, a compaction of one project is rare, and a wider lock than the
+   * data strictly needs is cheaper to reason about than a lock map that has to
+   * be kept in step with the session. A queued operation runs whatever the
+   * previous one did — a failed compaction must not wedge the next write.
+   */
+  function withLevel(scope, operation) {
+    const key = String(scope ?? "");
+    const previous = levelTails.get(key) ?? Promise.resolve();
+    const result = previous.then(operation, operation);
+    levelTails.set(key, result.then(() => {}, () => {}));
+    return result;
+  }
+
+  /**
+   * One host read, with its failure translated.
+   *
+   * A rejected host call is not a memory decision, and its code belongs to the
+   * host: letting it through would hand a panel channel or an agent tool a code
+   * this plugin never documented.
+   */
+  async function host(call, what) {
+    try {
+      return await call();
+    } catch (error) {
+      fail("UNAVAILABLE", `Memory could not read ${what} (${error?.code ?? error}).`);
+    }
+  }
+
   async function context(toolContext) {
     check(toolContext?.signal);
     if (toolContext && (typeof toolContext.sessionId !== "string" || !toolContext.sessionId)) {
       fail("NO_SESSION", "Memory tools require a host-bound session.");
     }
-    const active = await api.session.getActive();
+    const active = await host(() => api.session.getActive(), "the selected session");
     if (toolContext && active?.sessionId !== toolContext.sessionId) {
       fail("SESSION_CHANGED", "The invoking session is no longer selected. Retry in that session.");
     }
@@ -56,8 +101,8 @@ function createMemoryService(api, options = {}) {
     // The owner key is the sidebar's grouping key, so the panel groups projects
     // exactly as the sidebar does. A label is cosmetic and never a key.
     const projectKey = projectOwner(path);
-    const workspace = path ? await api.workspace.get() : null;
-    const after = await api.session.getActive();
+    const workspace = path ? await host(() => api.workspace.get(), "the open folder") : null;
+    const after = await host(() => api.session.getActive(), "the selected session");
     check(toolContext?.signal);
     if (active.sessionId !== after?.sessionId || active.projectPath !== after?.projectPath) {
       fail(toolContext ? "SESSION_CHANGED" : "CONTEXT_CHANGED", "The selected session changed. Refresh memories before retrying.");
@@ -135,6 +180,14 @@ function createMemoryService(api, options = {}) {
       const duplicate = data.entries.some((other) => other.id !== entry.id && other.scope === args.scope
         && other.owner === owner && isActive(other) && other.content === content);
       if (duplicate) fail("CONFLICT", "This scope already contains that memory.");
+      // An update is charged like a save. It used to skip the check, so an edit
+      // could push a level past its character ceiling while every save was held
+      // to it — a slow, silent way around the same limit.
+      const others = data.entries.filter((other) => other.id !== entry.id && other.scope === args.scope
+        && other.owner === owner && isActive(other));
+      if (others.reduce((sum, other) => sum + other.content.length, 0) + content.length > limits.totalChars) {
+        fail("CAPACITY", `This memory level is full (${limits.totalChars} characters). Remove or supersede records first.`);
+      }
       const updated = { ...entry, title, content, revision: entry.revision + 1, updatedAt: now, source };
       data.entries[index] = updated;
       return publicEntry(updated);
@@ -168,90 +221,166 @@ function createMemoryService(api, options = {}) {
   }
 
   /**
-   * Rewrite one level smaller with a model, in place.
+   * Retire one level's rows behind the compacted replacements.
    *
-   * Called only when a write finds no room. The replacements are validated
-   * against the same rules as any other entry, the level's old rows are retired
-   * rather than deleted (so the history and `validUntil` trail survive), and the
-   * result is refused unless it actually frees space — a compactor that returns
-   * the same text, or more of it, leaves the original `MEMORY_CAPACITY` error to
-   * reach the caller instead of silently rewriting the store.
+   * `keepId` is the row an update is about to rewrite. Retiring it would be
+   * silently wrong: `change()` would still find the row by id, update it in
+   * place, and leave its `validUntil` set, so the caller would get a success
+   * while the new text was not in the active level at all. The row keeps its
+   * identity and revision instead, and its own length is charged by the update.
    */
-  async function compressLevel(data, scope, owner, incomingChars, signal) {
-    if (typeof options.compress !== "function") return false;
-    const limit = limitsFor(scope);
-    const active = data.entries.filter((entry) => entry.scope === scope
-      && entry.owner === owner && isActive(entry));
-    if (active.length < 2) return false;
-    const budget = limit.totalChars - incomingChars;
-    const maxEntries = limit.entries - 1;
-    if (budget < 200 || maxEntries < 1) return false;
-    check(signal);
-    let rewritten;
-    try {
-      rewritten = await options.compress({
-        scope,
-        budget,
-        maxEntries,
-        entries: active.map((entry) => ({ title: entry.title ?? "", content: entry.content })),
-        signal,
-      });
-    } catch {
-      return false;
-    }
-    check(signal);
-    if (!Array.isArray(rewritten) || rewritten.length === 0) return false;
-
-    const accepted = [];
-    let total = 0;
-    for (const item of rewritten) {
-      if (!item || typeof item.content !== "string") return false;
-      let content;
-      let title;
-      try {
-        content = contentText(item.content, scope);
-        title = titleText(item.title);
-      } catch {
-        return false;
-      }
-      if (accepted.length >= maxEntries || total + content.length > budget) return false;
-      accepted.push({ title, content });
-      total += content.length;
-    }
-    const before = active.reduce((sum, entry) => sum + entry.content.length, 0);
-    if (accepted.length === active.length && total >= before) return false;
-
+  function applyCompaction(data, plan, accepted, keepId) {
     const now = new Date().toISOString();
-    for (const entry of active) supersede(entry, null, now);
-    for (const item of accepted) {
+    for (const entry of data.entries) {
+      if (entry.id === keepId) continue;
+      if (entry.scope === plan.scope && entry.owner === plan.owner && isActive(entry)) {
+        supersede(entry, null, now);
+      }
+    }
+    for (const item of accepted.entries) {
       data.entries.push({
-        id: randomUUID(), scope, owner, title: item.title, content: item.content,
+        id: randomUUID(), scope: plan.scope, owner: plan.owner,
+        title: item.title, content: item.content,
         revision: 1, source: "ai", createdAt: now, updatedAt: now,
         validUntil: null, supersededBy: null,
       });
     }
-    return true;
+    // A level that has been compacted many times accumulates retired rows, and
+    // the document refuses to be written past its row ceiling — which would make
+    // the store read-only, including unable to compact again. Older history of
+    // this level goes first, and only ever when the document is actually near
+    // that ceiling; `pruneRetiredHistory` never touches an active entry.
+    const dropped = pruneRetiredHistory(data, plan.scope, plan.owner);
+    if (dropped) console.log(`[official-enhancements] memory compaction dropped ${dropped} retired rows`);
+  }
+
+  /** Apply one change and publish the document atomically. */
+  async function commit(data, args, bound, source, remove, signal) {
+    const memory = change(data, args, bound, source, remove);
+    await store.write(data, () => guard(bound, signal));
+    return memory;
   }
 
   /**
-   * One write, with a single compression retry when the level is full.
+   * Spend one completion on one level.
    *
-   * The retry is deliberately not recursive: a second capacity failure after a
-   * successful compression is reported as it is, so a model that keeps answering
-   * "still too big" cannot loop and cannot spend a completion per attempt.
+   * Everything that reaches the model is a copy: a snapshot of what was on disk
+   * when the level was read, and the write that is waiting. The answer is not
+   * believed — `validateCompactionResult` re-checks it, and the pending write is
+   * never part of it, so the user's own words cannot be paraphrased away.
    */
-  async function writeWithCompression(data, args, bound, source, remove, signal) {
-    try {
-      return { memory: change(data, args, bound, source, remove), compressed: false };
-    } catch (error) {
-      const compressible = error?.code === "MEMORY_CAPACITY"
-        && !remove && args.id === undefined && SCOPES.includes(args.scope);
-      if (!compressible) throw error;
-      const owner = scopeOwner(args.scope, bound);
-      const incoming = String(args.content ?? "").trim().length;
-      if (!await compressLevel(data, args.scope, owner, incoming, signal)) throw error;
-      return { memory: change(data, args, bound, source, remove), compressed: true };
+  async function compactLevel(plan, signal) {
+    if (typeof options.compress !== "function") {
+      fail("COMPACTION_FAILED", "No compactor is configured, so a full memory level cannot be written.");
     }
+    check(signal);
+    let raw;
+    try {
+      raw = await options.compress({
+        scope: plan.scope,
+        targetTotalLength: plan.target.totalChars,
+        maxEntries: plan.target.entries,
+        entries: plan.active.map(({ id, title, content, revision }) => ({ id, title, content, revision })),
+        pendingWrite: { title: plan.pending.title, content: plan.pending.content },
+        signal,
+      });
+    } catch (error) {
+      if (typeof error?.code === "string" && error.code.startsWith("MEMORY_")) throw error;
+      fail("COMPACTION_FAILED", `Memory compaction failed (${error?.message ?? error}). Nothing was changed.`);
+    }
+    check(signal);
+    return validateCompactionResult(raw, {
+      scope: plan.scope,
+      target: plan.target,
+      active: plan.active,
+      pending: plan.pending,
+    });
+  }
+
+  /**
+   * One write, in three turns of two queues.
+   *
+   * 1. A short turn of the commit queue decides: does this write fit as it is?
+   *    If it does, it is applied there and the call is over. If it does not, the
+   *    level is snapshotted with a fingerprint and the queue is released.
+   * 2. The model runs with no lock held. This is the only step that can take
+   *    seconds, and it is why a recall in another session is not made to wait.
+   * 3. A second short turn re-reads the level, refuses if the fingerprint moved,
+   *    re-checks the session and project, retires the old rows, writes the
+   *    compacted set, and then applies the original write to it. One transaction,
+   *    added to the file by the same temp-file-and-rename path as every other.
+   *
+   * The retry after a successful compaction is deliberately not recursive: a
+   * second capacity failure is reported as it is, so a model that keeps
+   * answering "still too big" cannot loop and cannot spend a completion per
+   * attempt.
+   */
+  async function writeOperation(args, bound, source, remove, signal) {
+    const owner = scopeOwner(args.scope, bound);
+
+    const planned = await serial(async () => {
+      const data = await store.read();
+      if (remove) {
+        const memory = await commit(data, args, bound, source, true, signal);
+        return { done: { memory, compressed: false, view: snapshot(data, bound) } };
+      }
+      // Length is checked before capacity, so an entry the level could never
+      // accept is refused without spending a completion on a hopeless compaction.
+      const content = contentText(args.content, args.scope);
+      const title = titleText(args.title === undefined ? "" : args.title);
+      const scale = projection({
+        entries: data.entries, scope: args.scope, owner, content, replacesId: args.id,
+      });
+      if (!scale.exceeds) {
+        const memory = await commit(data, args, bound, source, false, signal);
+        return { done: { memory, compressed: false, view: snapshot(data, bound) } };
+      }
+      // The projection is a rule about the level, not about this write: an
+      // idempotent save resolves to the entry that is already there and needs no
+      // room at all. Ask the writer itself, on a copy, before spending a
+      // completion — and let a compaction failure stay out of a write that would
+      // have succeeded untouched.
+      const probe = structuredClone(data);
+      let probeResult = null;
+      try {
+        probeResult = change(probe, args, bound, source, false);
+      } catch {
+        probeResult = null;
+      }
+      const before = probeResult && data.entries.find((entry) => entry.id === probeResult.id);
+      const after = probeResult && probe.entries.find((entry) => entry.id === probeResult.id);
+      // Unchanged means the write resolved to an entry that is already exactly
+      // this: a repeated save. An update always bumps the revision, so it still
+      // compacts when the projection says the level is at its ceiling.
+      if (before && after && before.revision === after.revision && before.content === after.content) {
+        await store.write(probe, () => guard(bound, signal));
+        return { done: { memory: probeResult, compressed: false, view: snapshot(probe, bound) } };
+      }
+
+      return {
+        scope: args.scope,
+        owner,
+        target: compactionTarget(args.scope),
+        fingerprint: levelFingerprint(data.entries, args.scope, owner),
+        active: activeEntries(data.entries, args.scope, owner).map(publicEntry),
+        pending: { title, content },
+        scale,
+      };
+    }, signal);
+    if (planned.done) return planned.done;
+
+    const accepted = await compactLevel(planned, signal);
+
+    return serial(async () => {
+      const data = await store.read();
+      if (levelFingerprint(data.entries, planned.scope, planned.owner) !== planned.fingerprint) {
+        fail("CONFLICT", "This memory level changed while it was being compacted. Refresh memories and retry.");
+      }
+      await guard(bound, signal);
+      applyCompaction(data, planned, accepted, args.id);
+      const memory = await commit(data, args, bound, source, false, signal);
+      return { memory, compressed: true, view: snapshot(data, bound) };
+    }, signal);
   }
 
   async function manual(args, remove) {
@@ -262,12 +391,9 @@ function createMemoryService(api, options = {}) {
     if (!sameContext(args.context, bound)) {
       fail("CONTEXT_CHANGED", "The selected session or project changed. Refresh memories before retrying.");
     }
-    const data = await store.read();
-    const written = await writeWithCompression(data, args, bound, "manual", remove);
-    await store.write(data, () => guard(bound));
-    return { ...snapshot(data, bound), compressed: written.compressed };
+    const written = await writeOperation(args, bound, "manual", remove);
+    return { ...written.view, compressed: written.compressed };
   }
-
 
   return {
     state: () => serial(async () => {
@@ -284,9 +410,9 @@ function createMemoryService(api, options = {}) {
       await store.write(data, () => guard(bound));
       return snapshot(data, bound);
     }),
-    save: (args) => serial(() => manual(args, false)),
-    remove: (args) => serial(() => manual(args, true)),
-    execute: (args, ctx) => serial(async () => {
+    save: (args) => withLevel(args?.scope, () => manual(args, false)),
+    remove: (args) => withLevel(args?.scope, () => manual(args, true)),
+    execute: async (args, ctx) => {
       fields(args, ["action", "scope", "query", "limit", "content", "title", "id", "expectedRevision"]);
       if (!["recall", "save", "delete"].includes(args.action)) fail("INVALID_INPUT", "Unknown memory action.");
       const read = args.action === "recall";
@@ -312,10 +438,11 @@ function createMemoryService(api, options = {}) {
       // User memory is written by the assistant like any other level: the entry
       // is in force as soon as it is stored, and the panel lists it for editing
       // or removal. Nothing is left waiting for a confirmation.
-      const written = await writeWithCompression(data, args, bound, "ai", args.action === "delete", ctx?.signal);
-      await store.write(data, () => guard(bound, ctx));
-      return { ok: true, memory: written.memory, ...(written.compressed ? { compressed: true } : {}) };
-    }, ctx?.signal),
+      return withLevel(args.scope, async () => {
+        const written = await writeOperation(args, bound, "ai", args.action === "delete", ctx?.signal);
+        return { ok: true, memory: written.memory, ...(written.compressed ? { compressed: true } : {}) };
+      });
+    },
     dispose: () => { disposed = true; return tail; },
   };
 }

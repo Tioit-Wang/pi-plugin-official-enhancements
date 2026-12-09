@@ -622,7 +622,7 @@ test("an adopted proposal that does not fit still lets a later one through", asy
   assert.equal(state.entries.filter((entry) => entry.content === "y".repeat(200)).length, 0);
 });
 
-test("a full level is compressed with a model before the write lands", async (t) => {
+test("a level at its ceiling is compacted with a model before the write lands", async (t) => {
   const requests = [];
   const f = await fixture(t, {
     compress: async (request) => {
@@ -632,56 +632,68 @@ test("a full level is compressed with a model before the write lands", async (t)
   });
   await f.service.updateSettings({ enabled: true });
   const { context } = await f.service.state();
-  for (let index = 0; index < 8; index += 1) {
+  // 3,500 of the user level's 4,000 characters: the next write is the one that
+  // reaches the ceiling, which is where a compaction is due.
+  for (let index = 0; index < 7; index += 1) {
     await f.service.save({ context, scope: "user", content: String(index).repeat(500) });
   }
-  assert.equal((await f.service.state()).entries.length, 8);
+  assert.equal((await f.service.state()).entries.length, 7);
 
-  const added = "Also run biome before commit.";
+  const added = "z".repeat(500);
   const saved = await f.service.save({ context, scope: "user", content: added });
   assert.equal(saved.compressed, true, "the write reports the compression it needed");
   const active = saved.entries.filter((entry) => entry.validUntil === null);
-  assert.equal(active.length, 2, "the compressed entry and the new one");
-  assert.equal(active.some((entry) => entry.content === added), true);
-  assert.equal(requests.length, 1, "one compression per write");
+  assert.equal(active.length, 2, "the compacted entry and the new one");
+  assert.equal(active.some((entry) => entry.content === added), true, "the pending write lands verbatim");
+  assert.equal(requests.length, 1, "one compaction per write");
   assert.equal(requests[0].scope, "user");
-  assert.equal(requests[0].maxEntries, 49, "one slot is kept for the incoming entry");
-  assert.equal(requests[0].budget, 4000 - added.length);
-  assert.equal(requests[0].entries.length, 8);
+  assert.equal(requests[0].maxEntries, 40, "80% of the level's 50 entries");
+  assert.equal(requests[0].targetTotalLength, 3200, "80% of the level's 4,000 characters");
+  assert.equal(requests[0].entries.length, 7, "the level as it was, not one entry less");
+  assert.equal(requests[0].pendingWrite.content, added, "the waiting write travels with the request");
+  assert.deepEqual(
+    Object.keys(requests[0].entries[0]).sort(),
+    ["content", "id", "revision", "title"],
+    "the model sees the identity a compaction has to preserve",
+  );
 
   // The rows that were compacted are retired, not deleted, so history survives.
   const disk = JSON.parse(await readFile(join(f.directory, "memory.v1.json"), "utf8"));
-  assert.equal(disk.entries.length, 10);
-  assert.equal(disk.entries.filter((entry) => entry.validUntil !== null).length, 8);
+  assert.equal(disk.entries.length, 9);
+  assert.equal(disk.entries.filter((entry) => entry.validUntil !== null).length, 7);
   assert.deepEqual(contents(await f.recall()).sort(), [
     "Use pnpm. Answer in Chinese. Keep code identifiers in English.",
     added,
-  ].sort(), "the compressed entry and the new one are what recall returns");
+  ].sort(), "the compacted entry and the new one are what recall returns");
 });
 
-test("a compression that frees no room leaves the refusal and the store alone", async (t) => {
+test("a compaction that frees no room leaves the refusal and the store alone", async (t) => {
   const f = await fixture(t, {
-    // Still over the budget the service asked for, and a second failure mode in
-    // one place: a compactor that cannot help must not rewrite anything.
-    compress: async () => [{ title: "", content: "y".repeat(3990) }],
+    // Well formed, inside every per-entry limit, and exactly as large as what it
+    // replaced: a compactor that cannot help must not rewrite anything.
+    compress: async (request) => request.entries.map(({ title, content }) => ({ title, content })),
   });
   await f.service.updateSettings({ enabled: true });
   const { context } = await f.service.state();
-  for (let index = 0; index < 8; index += 1) {
+  for (let index = 0; index < 7; index += 1) {
     await f.service.save({ context, scope: "user", content: String(index).repeat(500) });
   }
-  await rejectsCode(f.service.save({ context, scope: "user", content: "one more fact" }), "MEMORY_CAPACITY");
-  assert.equal((await f.service.state()).entries.length, 8, "nothing was retired or added");
+  await rejectsCode(f.service.save({ context, scope: "user", content: "z".repeat(500) }), "MEMORY_CAPACITY");
+  assert.equal((await f.service.state()).entries.length, 7, "nothing was retired or added");
 
   const failing = await fixture(t, {
     compress: async () => { throw new Error("provider unavailable"); },
   });
   await failing.service.updateSettings({ enabled: true });
   const { context: failingContext } = await failing.service.state();
-  for (let index = 0; index < 8; index += 1) {
+  for (let index = 0; index < 7; index += 1) {
     await failing.service.save({ context: failingContext, scope: "user", content: String(index).repeat(500) });
   }
-  await rejectsCode(failing.service.save({ context: failingContext, scope: "user", content: "one more fact" }), "MEMORY_CAPACITY");
+  await rejectsCode(
+    failing.service.save({ context: failingContext, scope: "user", content: "z".repeat(500) }),
+    "MEMORY_COMPACTION_FAILED",
+  );
+  assert.equal((await failing.service.state()).entries.length, 7, "a failed compaction changes nothing");
 });
 
 test("one folder is one project however the host spells its path", async (t) => {
