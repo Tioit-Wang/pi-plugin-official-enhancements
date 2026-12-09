@@ -6,9 +6,12 @@ const require = createRequire(import.meta.url);
 const deferred = () => Promise.withResolvers();
 
 async function host(t, stored = {}) {
+  // A static specifier: the cache entry is dropped by its resolved path, then the
+  // same literal require re-executes the module. A computed `require(entry)` would
+  // be a dynamic module load for anyone auditing what this package can do.
   const entry = require.resolve("../main.js");
   delete require.cache[entry];
-  const plugin = require(entry);
+  const plugin = require("../main.js");
   const requests = [], writes = [], events = [], titles = [];
   let turnEnded;
   const api = {

@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import test from "node:test";
+import memoryPolicyExtension from "../agent/memory-policy.mjs";
 
 const require = createRequire(import.meta.url);
 const { createMemoryService } = require("../memory/service.js");
@@ -221,8 +222,10 @@ test("the policy reaches the system prompt only while memory is on", async (t) =
   });
 
   const handlers = new Map();
-  const extension = await import("../agent/memory-policy.mjs");
-  extension.default({ on: (name, handler) => handlers.set(name, handler) });
+  // Loaded the way the sidecar loads it: the module's default export is a factory
+  // that registers the hook. A static import, so the package contains no dynamic
+  // module load for an auditor to weigh.
+  memoryPolicyExtension({ on: (name, handler) => handlers.set(name, handler) });
   const handler = handlers.get("before_agent_start");
   assert.equal(typeof handler, "function", "the extension registers the hook the host calls");
   const base = "You are a coding agent.";
