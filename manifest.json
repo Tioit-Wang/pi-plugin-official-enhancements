@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "id": "pi.official-enhancements",
   "name": "Official Enhancements",
-  "version": "0.14.0",
-  "description": "Composer suggestions, prompt enhancement, session titles, and optional local memory at user and project levels, with a resident usage policy in the system prompt, independently controlled AI recall and writes, supersession history instead of destructive edits, and automatic compaction when a level reaches its ceiling.",
+  "version": "0.15.0",
+  "description": "Composer suggestions, prompt enhancement, session titles, and optional local memory at user and project levels, with a resident usage policy in the system prompt, independently controlled AI recall and writes, supersession history instead of destructive edits, configurable memory thresholds and compaction model, and automatic compaction when a level reaches its ceiling.",
   "i18n": {
     "en": {
       "name": "Official Enhancements",

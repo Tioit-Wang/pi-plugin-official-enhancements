@@ -952,6 +952,48 @@ button {
   text-wrap: pretty;
 }
 
+/*
+ * The thresholds read as a small table: one level per line, three fields beside
+ * it. Minimums are printed under each field because the page enforces them and
+ * nothing enforces an upper bound — the compaction model's input budget does,
+ * and the hint above the table says so.
+ */
+.oe-limits {
+  display: grid;
+  gap: 10px;
+  border-radius: var(--oe-radius-md-plus);
+  background: var(--oe-tile);
+  padding: 12px 14px;
+}
+
+.oe-limit-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px 14px;
+}
+
+.oe-limit-level {
+  min-width: 92px;
+  color: var(--oe-text-muted);
+  font-size: var(--oe-text-sm);
+}
+
+.oe-limit-field {
+  display: grid;
+  gap: 3px;
+}
+
+.oe-limit-label,
+.oe-limit-min {
+  color: var(--oe-text-faint);
+  font-size: var(--oe-text-2xs);
+}
+
+.oe-number {
+  width: 96px;
+}
+
 /* ------------------------------------------------------------- disclosure */
 
 .oe-disclosure {

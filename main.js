@@ -141,14 +141,15 @@ function parseMemoryReplacements(text) {
  * an answer this build cannot read, `MEMORY_COMPACTION_FAILED` when no model
  * could be asked at all.
  */
-async function compactMemoryLevel({ scope, targetTotalLength, maxEntries, entries, pendingWrite }) {
+async function compactMemoryLevel({ scope, targetTotalLength, maxEntries, entries, pendingWrite, modelKey }) {
   if (!Array.isArray(entries) || entries.length === 0) {
     throw Object.assign(new Error("Nothing to compact."), { code: "MEMORY_COMPACTION_INVALID" });
   }
   const models = await listModels();
-  // The same chain the rest of the plugin uses: no pinned model, then the
-  // session's own model, then the one the last conversation used.
-  const resolved = await resolveCompletionModel(models, "");
+  // The model the memory page pins, then the plugin's usual chain: the
+  // conversation's own model, the one the last session used, whatever is enabled.
+  // A pinned model that is disabled or gone falls through instead of failing.
+  const resolved = await resolveCompletionModel(models, modelKey ?? "");
   if (!resolved.modelKey) {
     throw Object.assign(new Error("No model is available to compact memory."), { code: "MEMORY_COMPACTION_FAILED" });
   }
@@ -1086,14 +1087,15 @@ async function onRendererCall(method, args) {
  * check a model and run the enhancement by hand.
  */
 const PANEL_CHANNELS = {
-  "memory.state": async () => ({ ...await memory().state(), toolAvailable: memoryToolAvailable }),
+  "memory.state": async () => ({ ...await memory().state(), toolAvailable: memoryToolAvailable, models: await listModels() }),
   // The panel's switches are the only way memory is turned on or off, so this is
   // where the extension's copy of the switch is republished — before the answer
-  // is handed back, so the next turn already sees it.
   "memory.settings": async (payload) => {
     const state = await memory().updateSettings(payload?.partial);
     await publishMemoryPolicyState(state.settings);
-    return { ...state, toolAvailable: memoryToolAvailable };
+    // The picker is fed from here too: a reply without the list would empty it
+    // the moment a switch is flipped.
+    return { ...state, toolAvailable: memoryToolAvailable, models: await listModels() };
   },
   "memory.save": async (payload) => ({ ...await memory().save(payload), toolAvailable: memoryToolAvailable }),
   "memory.delete": async (payload) => ({ ...await memory().remove(payload), toolAvailable: memoryToolAvailable }),

@@ -16,6 +16,15 @@ const DEFAULT_SETTINGS = {
   projectEnabled: true,
   aiReadEnabled: true,
   aiWriteEnabled: false,
+  compactionModelKey: "",
+  limits: {
+    userContentChars: 500,
+    userEntries: 50,
+    userTotalChars: 4000,
+    projectContentChars: 2000,
+    projectEntries: 100,
+    projectTotalChars: 32768,
+  },
 };
 
 async function fixture(t, options = {}) {

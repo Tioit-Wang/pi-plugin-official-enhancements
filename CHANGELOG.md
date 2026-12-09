@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.15.0 — 2026-12-09
+
+- Choose the model compaction uses. The memory page gains **Compaction model**:
+  follow the conversation (the default, unchanged behaviour) or pin one. A pinned
+  model that is disabled or missing falls through the plugin's usual chain instead
+  of failing, and the choice travels with the compaction request — the service
+  never resolves a model itself.
+- Configure the memory thresholds. Each level now stores its own per-memory
+  length, entry count and total characters in the document's settings, and every
+  read path — validation, projection, compaction target, history pruning, the
+  panel's limit placeholder — uses them instead of the built-in table. Files
+  written before this release carry no thresholds and open with the same numbers
+  they had, so nothing changes until someone edits one.
+- Only minimums are enforced: 100/5/500 for the user level, 200/5/2000 for the
+  project level. There is no maximum, because the honest bound is the compaction
+  model's input budget, which the plugin cannot measure; the panel says so beside
+  the fields instead of inventing a number. A ceiling set below what a level
+  already holds is refused where it is set, with the current count in the message,
+  rather than turning the next write into a storage error.
+- The panel's numbers commit on blur or Enter, not per keystroke: each commit is
+  a settings write, and clamping mid-typing would fight the user. `memory.state`
+  and `memory.settings` now also return the model list, so the picker survives a
+  switch being flipped.
+- Tests: the configured ceiling, the 80% target derived from it, a partial limits
+  patch keeping the rest, a ceiling below usage, a threshold under its floor, and
+  a pinned model reaching the provider.
+
 ## 0.14.0 — 2026-12-09
 
 - Put a resident memory policy in the system prompt. `contributes.agentExtensions`

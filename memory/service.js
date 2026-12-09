@@ -3,7 +3,7 @@
 const { randomUUID } = require("node:crypto");
 const { createStore } = require("./store.js");
 const {
-  fail, fields, settingsPatch, limitsFor, contentText, scopeOwner,
+  fail, fields, settingsPatch, settingsFrom, limitsFor, contentText, scopeOwner, MIN_LIMITS,
   visibleEntries, publicEntry, sameContext, isActive, recall, normalizeProjectPath, projectOwner,
 } = require("./model.js");
 const {
@@ -125,8 +125,11 @@ function createMemoryService(api, options = {}) {
       context: { ...bound },
       entries: visibleEntries(data.entries, bound).filter(isActive).map(publicEntry),
       limits: {
-        user: limitsFor("user"),
-        project: limitsFor("project"),
+        user: limitsFor("user", data.settings.limits),
+        project: limitsFor("project", data.settings.limits),
+        // Floors the panel must not go below; there is no ceiling to echo,
+        // because the honest one is the compaction model's input budget.
+        minimums: { ...MIN_LIMITS },
       },
     };
   }
@@ -159,7 +162,7 @@ function createMemoryService(api, options = {}) {
 
   function change(data, args, bound, source, remove) {
     const owner = scopeOwner(args.scope, bound);
-    const limits = limitsFor(args.scope);
+    const limits = limitsFor(args.scope, data.settings.limits);
     if (args.id !== undefined && (typeof args.id !== "string" || !/^[a-zA-Z0-9-]{1,80}$/.test(args.id))) {
       fail("INVALID_INPUT", "Invalid memory ID.");
     }
@@ -175,7 +178,7 @@ function createMemoryService(api, options = {}) {
         supersede(entry, null, now);
         return { id: entry.id, deleted: true };
       }
-      const content = contentText(args.content, args.scope);
+      const content = contentText(args.content, args.scope, data.settings.limits);
       const title = args.title === undefined ? entry.title ?? "" : titleText(args.title);
       const duplicate = data.entries.some((other) => other.id !== entry.id && other.scope === args.scope
         && other.owner === owner && isActive(other) && other.content === content);
@@ -194,7 +197,7 @@ function createMemoryService(api, options = {}) {
     }
 
     if (args.expectedRevision !== undefined) fail("INVALID_INPUT", "A revision requires a memory ID.");
-    const content = contentText(args.content, args.scope);
+    const content = contentText(args.content, args.scope, data.settings.limits);
     const title = titleText(args.title);
     const key = normalizeKey(title);
     const owned = data.entries.filter((entry) => entry.scope === args.scope
@@ -250,7 +253,7 @@ function createMemoryService(api, options = {}) {
     // the store read-only, including unable to compact again. Older history of
     // this level goes first, and only ever when the document is actually near
     // that ceiling; `pruneRetiredHistory` never touches an active entry.
-    const dropped = pruneRetiredHistory(data, plan.scope, plan.owner);
+    const dropped = pruneRetiredHistory(data, plan.scope, plan.owner, plan.limits);
     if (dropped) console.log(`[official-enhancements] memory compaction dropped ${dropped} retired rows`);
   }
 
@@ -282,6 +285,7 @@ function createMemoryService(api, options = {}) {
         maxEntries: plan.target.entries,
         entries: plan.active.map(({ id, title, content, revision }) => ({ id, title, content, revision })),
         pendingWrite: { title: plan.pending.title, content: plan.pending.content },
+        modelKey: plan.modelKey ?? "",
         signal,
       });
     } catch (error) {
@@ -294,6 +298,7 @@ function createMemoryService(api, options = {}) {
       target: plan.target,
       active: plan.active,
       pending: plan.pending,
+      limits: plan.limits,
     });
   }
 
@@ -326,10 +331,11 @@ function createMemoryService(api, options = {}) {
       }
       // Length is checked before capacity, so an entry the level could never
       // accept is refused without spending a completion on a hopeless compaction.
-      const content = contentText(args.content, args.scope);
+      const content = contentText(args.content, args.scope, data.settings.limits);
       const title = titleText(args.title === undefined ? "" : args.title);
       const scale = projection({
         entries: data.entries, scope: args.scope, owner, content, replacesId: args.id,
+        limits: data.settings.limits,
       });
       if (!scale.exceeds) {
         const memory = await commit(data, args, bound, source, false, signal);
@@ -360,7 +366,9 @@ function createMemoryService(api, options = {}) {
       return {
         scope: args.scope,
         owner,
-        target: compactionTarget(args.scope),
+        target: compactionTarget(args.scope, data.settings.limits),
+        limits: data.settings.limits,
+        modelKey: data.settings.compactionModelKey,
         fingerprint: levelFingerprint(data.entries, args.scope, owner),
         active: activeEntries(data.entries, args.scope, owner).map(publicEntry),
         pending: { title, content },
@@ -395,6 +403,39 @@ function createMemoryService(api, options = {}) {
     return { ...written.view, compressed: written.compressed };
   }
 
+  /**
+   * Refuse a ceiling that is already below what a level holds.
+   *
+   * The document is validated on every write, so a threshold set under the
+   * current content would turn the next save — and the next compaction — into a
+   * storage error with no explanation. Setting it is the moment to say so, and
+   * the message names the number that would have to be removed.
+   */
+  function assertUsageWithinLimits(entries, limits) {
+    for (const entry of entries) {
+      if (!isActive(entry)) continue;
+      const limit = limitsFor(entry.scope, limits);
+      if (entry.content.length > limit.contentChars) {
+        fail("INVALID_INPUT", `A ${entry.scope} memory is already ${entry.content.length} characters, longer than the new per-memory limit of ${limit.contentChars}.`);
+      }
+    }
+    const levels = new Map();
+    for (const entry of entries) {
+      if (!isActive(entry)) continue;
+      const key = `${entry.scope}\u0000${entry.owner}`;
+      const level = levels.get(key) ?? { scope: entry.scope, count: 0, chars: 0 };
+      level.count += 1;
+      level.chars += entry.content.length;
+      levels.set(key, level);
+    }
+    for (const level of levels.values()) {
+      const limit = limitsFor(level.scope, limits);
+      if (level.count > limit.entries || level.chars > limit.totalChars) {
+        fail("INVALID_INPUT", `This ceiling is below what this ${level.scope} level already holds (${level.count} of ${limit.entries} entries, ${level.chars} of ${limit.totalChars} characters).`);
+      }
+    }
+  }
+
   return {
     state: () => serial(async () => {
       const bound = await context();
@@ -406,7 +447,13 @@ function createMemoryService(api, options = {}) {
       settingsPatch(partial);
       const bound = await context();
       const data = await store.read();
-      data.settings = { ...data.settings, ...partial };
+      // A partial limits patch changes only the keys it names: the rest of the
+      // document's own budget has to survive the merge.
+      const merged = { ...data.settings, ...partial };
+      if (partial.limits) merged.limits = { ...data.settings.limits, ...partial.limits };
+      const settings = settingsFrom(merged);
+      assertUsageWithinLimits(data.entries, settings.limits);
+      data.settings = settings;
       await store.write(data, () => guard(bound));
       return snapshot(data, bound);
     }),

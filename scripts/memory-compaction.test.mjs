@@ -17,8 +17,9 @@ import memoryPolicyExtension from "../agent/memory-policy.mjs";
 const require = createRequire(import.meta.url);
 const { createMemoryService } = require("../memory/service.js");
 const {
-  HISTORY_ROW_BUDGET, compactionTarget, levelFingerprint, projection, pruneRetiredHistory,
+  compactionTarget, historyRowBudget, levelFingerprint, projection, pruneRetiredHistory,
 } = require("../memory/compaction.js");
+const { DEFAULT_LIMITS } = require("../memory/model.js");
 const prompts = require("../memory/prompts.js");
 
 async function fixture(t, options = {}) {
@@ -275,21 +276,22 @@ test("a document near its row ceiling drops old history instead of going read-on
   });
   // Three active rows, then enough retired history to push the document past the
   // ceiling a few compactions from now.
+  const budget = historyRowBudget(DEFAULT_LIMITS);
   const entries = [row(1), row(2), row(3)];
-  for (let index = 4; index < HISTORY_ROW_BUDGET + 60; index += 1) {
+  for (let index = 4; index < budget + 60; index += 1) {
     entries.push(row(index, { validUntil: "2026-02-01T00:00:00.000Z" }));
   }
   const data = { entries };
-  const dropped = pruneRetiredHistory(data, "user", "local-user");
+  const dropped = pruneRetiredHistory(data, "user", "local-user", DEFAULT_LIMITS);
   assert.ok(dropped > 0, "the oldest history is what goes");
-  assert.equal(data.entries.length, HISTORY_ROW_BUDGET);
+  assert.equal(data.entries.length, budget);
   assert.deepEqual(
     data.entries.filter((entry) => entry.validUntil === null).map((entry) => entry.id),
     ["row-1", "row-2", "row-3"],
     "nothing active is ever dropped",
   );
   assert.equal(data.entries.some((entry) => entry.id === "row-4"), false, "oldest retired row went first");
-  assert.equal(pruneRetiredHistory(data, "user", "local-user"), 0, "a document inside the budget is untouched");
+  assert.equal(pruneRetiredHistory(data, "user", "local-user", DEFAULT_LIMITS), 0, "a document inside the budget is untouched");
 });
 
 test("an idempotent save at the ceiling spends no completion", async (t) => {
@@ -329,4 +331,41 @@ test("a compaction keeps entries that differ only by case", async (t) => {
   const active = saved.entries.filter((entry) => entry.validUntil === null).map((entry) => entry.content);
   assert.equal(active.includes("src/App.jsx"), true);
   assert.equal(active.includes("src/app.jsx"), true);
+});
+
+
+test("a level is held to the ceiling the panel configured", async (t) => {
+  const asks = [];
+  const f = await fixture(t, {
+    compress: async (request) => { asks.push(request); return [{ title: "", content: "x".repeat(100) }]; },
+  });
+  await f.service.updateSettings({ limits: { userTotalChars: 1000, userEntries: 10 } });
+  await f.service.save({ context: f.context, scope: "user", content: "a".repeat(400) });
+  await f.service.save({ context: f.context, scope: "user", content: "b".repeat(400) });
+  assert.equal(asks.length, 0, "800 of the configured 1,000 still fits");
+  const third = await f.service.save({ context: f.context, scope: "user", content: "c".repeat(200) });
+  assert.equal(third.compressed, true, "the configured ceiling is the one that triggers");
+  assert.equal(asks[0].targetTotalLength, 800, "80% of the configured 1,000");
+  assert.equal(asks[0].maxEntries, 8, "80% of the configured 10 entries");
+});
+
+test("the panel cannot set a ceiling below what a level already holds", async (t) => {
+  const f = await fixture(t);
+  await f.service.save({ context: f.context, scope: "user", content: "a".repeat(300) });
+  await f.service.save({ context: f.context, scope: "user", content: "b".repeat(300) });
+  await rejectsCode(f.service.updateSettings({ limits: { userTotalChars: 500 } }), "MEMORY_INVALID_INPUT");
+  await rejectsCode(f.service.updateSettings({ limits: { userContentChars: 100 } }), "MEMORY_INVALID_INPUT");
+  const state = await f.service.state();
+  assert.equal(state.settings.limits.userTotalChars, 4000, "a refused change leaves the ceiling alone");
+  assert.equal(state.entries.length, 2);
+});
+
+test("a threshold under its floor is refused, and a partial patch keeps the rest", async (t) => {
+  const f = await fixture(t);
+  await rejectsCode(f.service.updateSettings({ limits: { userEntries: 4 } }), "MEMORY_INVALID_INPUT");
+  await rejectsCode(f.service.updateSettings({ limits: { projectTotalChars: 1999 } }), "MEMORY_INVALID_INPUT");
+  const state = await f.service.updateSettings({ limits: { userEntries: 20 } });
+  assert.equal(state.settings.limits.userEntries, 20);
+  assert.equal(state.settings.limits.userContentChars, 500, "the keys a patch does not name survive");
+  assert.equal(state.limits.minimums.userEntries, 5, "the page is told the floor it must respect");
 });

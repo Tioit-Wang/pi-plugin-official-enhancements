@@ -155,8 +155,27 @@ combined recall. Conflicting statements remain visible rather than being
 semantically rewritten.
 
 Limits are per level, because a user entry is far more expensive than a project
-entry: 500 UTF-16 code units and 50 entries / 4,000 characters for the profile,
-2,000 code units and 100 entries / 32 KB per project. A recall returns 512 query
+entry, and every one of the six is a setting rather than a constant:
+
+| Threshold | Ships as | Floor |
+|---|---|---|
+| user per-memory characters | 500 | 100 |
+| user entries / total characters | 50 / 4,000 | 5 / 500 |
+| project per-memory characters | 2,000 | 200 |
+| project entries / total characters | 100 / 32,768 | 5 / 2,000 |
+
+The document stores them under `settings.limits`, `limitsFrom()` merges that with
+the shipped table on every read (a file written before this existed has none and
+opens unchanged), and `validateDocument`, `projection`, `compactionTarget`,
+`historyRowBudget` and the panel's limit placeholder all read the merged value —
+there is no second copy of the numbers to drift. Only the floors are enforced:
+the honest upper bound is what the compaction model can read in one request,
+which this process cannot measure, so the page states the rule instead of
+refusing a size. A patch that would put a ceiling under what a level already
+holds is refused while it is being set, because the alternative is a level whose
+next write fails validation.
+
+A recall returns 512 query
 characters maximum, 20 entries and 6,000 content characters (default 10).
 `truncated` reports omitted matching records; JSON metadata is additional to the
 content budget. A write that would exceed a level's capacity is compacted first

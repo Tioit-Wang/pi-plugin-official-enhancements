@@ -18,6 +18,8 @@ test("panel management and the declared agent tool share durable memory through 
   const storedSettings = { predictionsEnabled: false, titlesEnabled: false };
   let completions = 0;
   let modelList = [];
+  /** The model key each completion was asked for, in order. */
+  const askModels = [];
   const prompts = require("../memory/prompts.js");
   globalThis.pi = {
     plugin: { getDataPath: async () => directory, getSettings: async () => ({ ...storedSettings }), setSettings: async (partial) => Object.assign(storedSettings, partial) },
@@ -31,6 +33,7 @@ test("panel management and the declared agent tool share durable memory through 
       unregisterTool: async (name) => tools.delete(name),
       complete: async (input) => {
         completions++;
+        askModels.push(input.modelKey);
         assert.equal(input.system, prompts.MEMORY_COMPRESSION_PROMPT, "only the compression prompt reaches a model here");
         return { text: JSON.stringify({ memories: [{ title: "汇总", content: "z".repeat(300) }] }) };
       },
@@ -102,9 +105,13 @@ test("panel management and the declared agent tool share durable memory through 
   assert.equal(removed.toolAvailable, true);
   assert.equal(removed.entries.length, 1);
 
-  // A full level is compacted by the model, and the write that needed the room
-  // still lands. One completion, on the compression prompt, through the panel.
-  modelList = [{ key: "acme/model", label: "Model", supportsReasoning: false, thinkingLevels: [] }];
+  // A full level is compacted by the model the panel pinned — not by the first
+  // available one — and the write that needed the room still lands.
+  modelList = [
+    { key: "acme/first", label: "First", supportsReasoning: false, thinkingLevels: [] },
+    { key: "acme/second", label: "Second", supportsReasoning: false, thinkingLevels: [] },
+  ];
+  await plugin.onPanelInvoke("memory.settings", { partial: { compactionModelKey: "acme/second" } });
   const filled = await plugin.onPanelInvoke("memory.state");
   for (let index = 0; index < 7; index += 1) {
     const written = await plugin.onPanelInvoke("memory.save", {
@@ -128,6 +135,7 @@ test("panel management and the declared agent tool share durable memory through 
   });
   assert.equal(compacted.compressed, true, "the panel is told the level was compacted");
   assert.equal(completions, 1, "one compression, one completion");
+  assert.deepEqual(askModels, ["acme/second"], "the pinned compaction model is the one asked");
   const activeUser = compacted.entries.filter((entry) => entry.scope === "user" && entry.validUntil === null);
   assert.equal(activeUser.length, 2, "the compacted entry and the new one");
   assert.equal(activeUser.some((entry) => entry.content === "After compaction."), true);

@@ -237,10 +237,15 @@ used. Recalled entries travel to the conversation model as tool results.
 
 The local file is `<plugin-private-data>/memory.v1.json`, separate from the
 existing enhancement settings. It is ordinary JSON, not encrypted secret
-storage. Limits are 500 characters per user entry / 4,000 characters and 50
-entries per profile, and 2,000 characters per project entry / 32 KB and 100
-entries per project. A recall returns at most 20 entries / 6,000 characters
-(10 by default), and AI update/delete requires the last recalled revision.
+storage. Thresholds ship as 500 characters per user entry / 4,000 characters and
+50 entries per profile, and 2,000 characters per project entry / 32 KB and 100
+entries per project — and every one of the six is editable on the memory page.
+Only a minimum is enforced (100 / 5 / 500 for user, 200 / 5 / 2,000 for project);
+there is no maximum, because the real bound is what the compaction model can read
+in one request. Set a ceiling below what a level already holds and the change is
+refused with the current count, rather than turning the next write into an error.
+A recall returns at most 20 entries / 6,000 characters (10 by default), and AI
+update/delete requires the last recalled revision.
 
 When a write would reach a level's character or entry ceiling — not only cross
 it — the plugin does not refuse it: it asks the model to compact what that level
@@ -320,6 +325,19 @@ what is valid and the page renders the value that came back:
 | `titlePrompt` | string | the built-in title instruction |
 | `recentModelKey` | string | `""` (written by the plugin: the last session's model) |
 | `titleMaxChars` | number | `48`, clamped to 16–80 |
+
+Memory keeps its own switches and numbers in `memory.v1.json`, not in that record:
+
+| Key | Type | Default |
+|---|---|---|
+| `enabled`, `userEnabled`, `projectEnabled`, `aiReadEnabled`, `aiWriteEnabled` | boolean | `false`, `true`, `true`, `true`, `false` |
+| `compactionModelKey` | string | `""` (the conversation's model) |
+| `limits.userContentChars` / `limits.userEntries` / `limits.userTotalChars` | integer | `500` / `50` / `4000` |
+| `limits.projectContentChars` / `limits.projectEntries` / `limits.projectTotalChars` | integer | `2000` / `100` / `32768` |
+
+The six thresholds accept any whole number at or above their floor (see *User and
+project memory*); there is no ceiling, so the model's input budget is the real
+limit. `recallEntries`, `recallChars` and the 4 MiB file cap are fixed.
 
 ## Permissions
 

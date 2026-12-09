@@ -12,6 +12,46 @@ function contextKey(context) {
 }
 
 /**
+ * One threshold field.
+ *
+ * The number is committed on blur or Enter, never per keystroke: every commit is
+ * a settings write, and clamping mid-typing would fight what the user is typing.
+ * `min` is the only bound the host and this page agree on — the upper bound
+ * belongs to the compaction model's input budget, which the page can only
+ * describe.
+ */
+function NumberField({ label, value, min, disabled, onCommit }) {
+  const [draft, setDraft] = useState(String(value ?? ""));
+  useEffect(() => setDraft(String(value ?? "")), [value]);
+  const commit = () => {
+    const number = Number.parseInt(draft, 10);
+    if (!Number.isSafeInteger(number) || number === value) {
+      setDraft(String(value ?? ""));
+      return;
+    }
+    onCommit(number);
+  };
+  return (
+    <input
+      className="oe-input oe-number"
+      type="number"
+      inputMode="numeric"
+      min={min}
+      aria-label={label}
+      disabled={disabled}
+      value={draft}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={commit}
+      onKeyDown={(event) => {
+        if (event.key !== "Enter") return;
+        event.preventDefault();
+        event.currentTarget.blur();
+      }}
+    />
+  );
+}
+
+/**
  * The memory workspace.
  *
  * Settings and records are separated, because they answer different questions
@@ -148,6 +188,28 @@ export function MemoryPanel({ bridge, disabled = false, locale: panelLocale, onE
     }
   }, [bridge, disabled, accept, load]);
   const settings = snapshot?.settings;
+  const models = snapshot?.models ?? [];
+  const minimums = snapshot?.limits?.minimums ?? {};
+  const limitRows = settings ? [
+    {
+      scope: "user",
+      label: copy.user,
+      fields: [
+        ["userContentChars", copy.thresholdContent],
+        ["userEntries", copy.thresholdEntries],
+        ["userTotalChars", copy.thresholdTotal],
+      ],
+    },
+    {
+      scope: "project",
+      label: copy.project,
+      fields: [
+        ["projectContentChars", copy.thresholdContent],
+        ["projectEntries", copy.thresholdEntries],
+        ["projectTotalChars", copy.thresholdTotal],
+      ],
+    },
+  ] : [];
   useEffect(() => {
     if (settings) onEnabled?.(settings.enabled === true);
   }, [settings?.enabled, onEnabled]);
@@ -354,6 +416,57 @@ export function MemoryPanel({ bridge, disabled = false, locale: panelLocale, onE
               />
             </div>
           </div>
+          <div className="oe-row">
+            <div className="oe-row-text">
+              <span className="oe-row-title">{copy.compactionModel}</span>
+              <span className="oe-row-hint">{copy.compactionModelHint}</span>
+            </div>
+            <div className="oe-row-control">
+              <select
+                className="oe-select"
+                aria-label={copy.compactionModel}
+                disabled={busy || !models.length}
+                value={settings.compactionModelKey ?? ""}
+                onChange={(event) => void mutate("memory.settings", {
+                  partial: { compactionModelKey: event.target.value },
+                }, "settingsSaved")}
+              >
+                <option value="">{copy.compactionModelFollow}</option>
+                {models.map((model) => (
+                  <option key={model.key} value={model.key}>{model.label || model.key}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+          {/* Minimums are the only bound this page enforces. The maximum belongs
+              to the compaction model's input budget, which the panel cannot read,
+              so the hint states the rule instead of inventing a number. */}
+          <section className="oe-limits" aria-label={copy.thresholds}>
+            <div className="oe-row-text">
+              <span className="oe-row-title">{copy.thresholds}</span>
+              <span className="oe-row-hint">{copy.thresholdsHint}</span>
+            </div>
+            {limitRows.map((row) => (
+              <div className="oe-limit-row" key={row.scope}>
+                <span className="oe-limit-level">{row.label}</span>
+                {row.fields.map(([key, label]) => (
+                  <label className="oe-limit-field" key={key}>
+                    <span className="oe-limit-label">{label}</span>
+                    <NumberField
+                      label={`${row.label} ${label}`}
+                      value={settings.limits?.[key]}
+                      min={minimums[key]}
+                      disabled={busy}
+                      onCommit={(number) => void mutate("memory.settings", {
+                        partial: { limits: { [key]: number } },
+                      }, "settingsSaved")}
+                    />
+                    <span className="oe-limit-min">{copy.minimumNote(minimums[key])}</span>
+                  </label>
+                ))}
+              </div>
+            ))}
+          </section>
           <p className="oe-footer-note">{copy.privacy}</p>
         </div>
       </details>

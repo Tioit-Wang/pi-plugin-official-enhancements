@@ -18,7 +18,7 @@
  */
 
 const { createHash } = require("node:crypto");
-const { MAX_STORED_ENTRIES, fail, isActive, limitsFor, contentText } = require("./model.js");
+const { DEFAULT_LIMITS, fail, isActive, limitsFor, contentText, maxStoredEntries } = require("./model.js");
 
 /**
  * Share of a level's hard ceiling a compaction aims for.
@@ -32,8 +32,8 @@ const { MAX_STORED_ENTRIES, fail, isActive, limitsFor, contentText } = require("
 const COMPACTION_TARGET_RATIO = 0.8;
 
 /** The budget one compaction is asked to fit, per level. */
-function compactionTarget(scope) {
-  const limit = limitsFor(scope);
+function compactionTarget(scope, limits = DEFAULT_LIMITS) {
+  const limit = limitsFor(scope, limits);
   return {
     totalChars: Math.max(200, Math.floor(limit.totalChars * COMPACTION_TARGET_RATIO)),
     entries: Math.max(1, Math.floor(limit.entries * COMPACTION_TARGET_RATIO)),
@@ -58,7 +58,11 @@ function levelKey(scope, owner) {
  * actually near the ceiling. Only retired rows of the level being compacted are
  * ever dropped, oldest first; an active entry is never removed here.
  */
-const HISTORY_ROW_BUDGET = MAX_STORED_ENTRIES - 100;
+
+/** How many rows the document may hold before the oldest retired ones go. */
+function historyRowBudget(limits) {
+  return Math.max(100, maxStoredEntries(limits) - 100);
+}
 
 /**
  * Drop the oldest retired rows of one level until the document fits its budget.
@@ -67,14 +71,15 @@ const HISTORY_ROW_BUDGET = MAX_STORED_ENTRIES - 100;
  * rows going away are the ones that compaction retired. Returns how many were
  * dropped, for the tests and for anyone reading a log.
  */
-function pruneRetiredHistory(data, scope, owner) {
-  if (data.entries.length <= HISTORY_ROW_BUDGET) return 0;
+function pruneRetiredHistory(data, scope, owner, limits) {
+  const budget = historyRowBudget(limits);
+  if (data.entries.length <= budget) return 0;
   const retired = data.entries
     .filter((entry) => entry.scope === scope && entry.owner === owner && !isActive(entry))
     .sort((a, b) => String(a.updatedAt).localeCompare(String(b.updatedAt)));
   let dropped = 0;
   for (const entry of retired) {
-    if (data.entries.length <= HISTORY_ROW_BUDGET) break;
+    if (data.entries.length <= budget) break;
     data.entries.splice(data.entries.indexOf(entry), 1);
     dropped += 1;
   }
@@ -112,8 +117,8 @@ function levelFingerprint(entries, scope, owner) {
  * not only past it: a write that lands exactly on the limit leaves nothing for
  * the next one.
  */
-function projection({ entries, scope, owner, content, replacesId }) {
-  const limit = limitsFor(scope);
+function projection({ entries, scope, owner, content, replacesId, limits = DEFAULT_LIMITS }) {
+  const limit = limitsFor(scope, limits);
   const active = activeEntries(entries, scope, owner);
   const replaced = replacesId ? active.find((entry) => entry.id === replacesId) : null;
   const currentTotal = active.reduce((sum, entry) => sum + entry.content.length, 0);
@@ -145,11 +150,11 @@ function fold(text) {
  * actually freed room, and that it did not spend the entry that is about to be
  * written verbatim.
  */
-function validateCompactionResult(raw, { scope, active, pending }) {
+function validateCompactionResult(raw, { scope, active, pending, limits = DEFAULT_LIMITS }) {
   if (!Array.isArray(raw)) {
     fail("COMPACTION_INVALID", "Memory compaction did not return a list of memories.");
   }
-  const limit = limitsFor(scope);
+  const limit = limitsFor(scope, limits);
   const pendingText = fold(pending?.content);
   const before = active.reduce((sum, entry) => sum + entry.content.length, 0);
   const accepted = [];
@@ -165,7 +170,7 @@ function validateCompactionResult(raw, { scope, active, pending }) {
     }
     let content;
     try {
-      content = contentText(item.content, scope);
+      content = contentText(item.content, scope, limits);
     } catch {
       fail("COMPACTION_INVALID", "Memory compaction returned an entry outside this level's length limit.");
     }
@@ -199,8 +204,8 @@ function validateCompactionResult(raw, { scope, active, pending }) {
 
 module.exports = {
   COMPACTION_TARGET_RATIO,
-  HISTORY_ROW_BUDGET,
   compactionTarget,
+  historyRowBudget,
   activeEntries,
   levelFingerprint,
   projection,
