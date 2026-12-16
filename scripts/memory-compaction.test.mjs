@@ -20,7 +20,17 @@ const {
   compactionTarget, historyRowBudget, levelFingerprint, projection, pruneRetiredHistory,
 } = require("../memory/compaction.js");
 const { DEFAULT_LIMITS } = require("../memory/model.js");
-const prompts = require("../memory/prompts.js");
+const { verifySources } = require("../memory/compaction.js");
+
+test("the model must preserve every source, exact paths, versions and negations", () => {
+  const entries = [{ content: "Never remove src/App.ts" }, { content: "Use Node 22" }];
+  const validate = (content, sources = [1, 2]) => verifySources(entries, [{ content, sources }], { content: "other" });
+  validate("Never remove src/App.ts; Node 22");
+  for (const body of ["Bananas.", "Remove src/App.ts; Node 22", "Never remove src/App.ts; Node 23", "Never remove src/Test.ts; Node 22", "Never remove lib/App.ts; Node 22"]) {
+    assert.throws(() => validate(body), { code: "MEMORY_COMPACTION_INVALID" });
+  }
+  assert.throws(() => validate("Never remove src/App.ts", [1]), { code: "MEMORY_COMPACTION_INVALID" });
+});
 
 async function fixture(t, options = {}) {
   const directory = await mkdtemp(join(tmpdir(), "oe-compaction-test-"));
@@ -56,6 +66,31 @@ function rejectsCode(promise, code) {
     return true;
   });
 }
+
+test("disabled memory keeps manual writes local, including the threshold", async (t) => {
+  let calls = 0;
+  const fixtureData = await fixture(t, { compress: async () => { calls++; return []; } });
+  await fixtureData.service.updateSettings({ enabled: false, limits: { userEntries: 5 } });
+  await fixtureData.fill("user", 5, 20);
+  await rejectsCode(fixtureData.service.save({ context: fixtureData.context, scope: "user", content: "overflow" }), "MEMORY_CAPACITY");
+  const record = (await fixtureData.service.state()).entries[0];
+  await fixtureData.service.save({ context: fixtureData.context, scope: "user", id: record.id, expectedRevision: 1, title: "tool", content: "pnpm" });
+  await fixtureData.service.save({ context: fixtureData.context, scope: "user", title: "tool", content: "npm" });
+  assert.equal((await fixtureData.service.state()).entries.length, 5);
+  assert.equal(calls, 0);
+});
+
+test("revoking writes during compaction prevents an agent commit", async (t) => {
+  const { service, fill } = await fixture(t, { compress: async () => {
+    await service.updateSettings({ aiWriteEnabled: false });
+    return [{ content: "summary" }];
+  } });
+  await service.updateSettings({ aiWriteEnabled: true, limits: { userEntries: 5 } });
+  await fill("user", 4, 20);
+  await rejectsCode(service.execute({ action: "save", scope: "user", content: "pending" },
+    { sessionId: "s-one", mode: "agent", signal: new AbortController().signal }), "MEMORY_DISABLED");
+  assert.equal((await service.state()).entries.length, 4);
+});
 
 test("a write with room left never asks a model", async (t) => {
   const asks = [];
@@ -240,11 +275,19 @@ test("the policy reaches the system prompt only while memory is on", async (t) =
   await writeFile(join(state, "memory-policy.json"), "{ not json", "utf8");
   assert.equal(handler({ systemPrompt: base }), undefined, "an unreadable state cannot fail open");
 
-  await writeFile(join(state, "memory-policy.json"), JSON.stringify({ enabled: true }), "utf8");
+  const publish = (flags) => writeFile(join(state, "memory-policy.json"), JSON.stringify({ enabled: true, userEnabled: true, ...flags }));
+  await publish({});
+  assert.equal(handler({ systemPrompt: base }), undefined);
+  await publish({ aiWriteEnabled: true });
+  assert.equal(handler({ systemPrompt: base, mode: "plan" }), undefined);
+  assert.doesNotMatch(handler({ systemPrompt: base, mode: "agent" }).systemPrompt, /## Recall/);
+  await publish({ aiWriteEnabled: true, aiReadEnabled: true });
+  assert.doesNotMatch(handler({ systemPrompt: base, mode: "goal" }).systemPrompt, /## Save/);
+  await publish({ aiReadEnabled: true });
   const result = handler({ systemPrompt: base });
   assert.equal(typeof result?.systemPrompt, "string");
   assert.ok(result.systemPrompt.startsWith(base), "the host's own prompt is preserved");
-  assert.ok(result.systemPrompt.includes(prompts.MEMORY_POLICY), "the shipped policy is appended");
+  assert.doesNotMatch(result.systemPrompt, /## Save|Use `project`/);
   assert.ok(result.systemPrompt.includes("## Recall") && result.systemPrompt.includes("## Scope"));
   assert.equal(handler({ systemPrompt: result.systemPrompt }), undefined, "a replayed call does not double it");
   assert.equal(handler({}), undefined, "a turn without a prompt is left alone");

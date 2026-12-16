@@ -35,7 +35,11 @@ test("panel management and the declared agent tool share durable memory through 
         completions++;
         askModels.push(input.modelKey);
         assert.equal(input.system, prompts.MEMORY_COMPRESSION_PROMPT, "only the compression prompt reaches a model here");
-        return { text: JSON.stringify({ memories: [{ title: "汇总", content: "z".repeat(300) }] }) };
+        const { entries, pendingWrite } = JSON.parse(input.messages[0].content);
+        assert.equal(pendingWrite.content, "After compaction.");
+        assert.equal(entries.some((entry) => "id" in entry), false);
+        if (completions === 1) return { text: JSON.stringify({ memories: [{ sources: entries.map((entry) => entry.source), content: "Bananas." }] }) };
+        return { text: JSON.stringify({ memories: [{ sources: entries.map((entry) => entry.source), content: "Use pnpm for projects 0 1 2 3 4 5 6 8" }] }) };
       },
     },
   };
@@ -49,27 +53,14 @@ test("panel management and the declared agent tool share durable memory through 
   });
 
   await plugin.onLoad();
-  const tool = tools.get("memory");
-  const { execute, ...descriptor } = tool;
-  const declared = manifest.contributes.agentTools.find((entry) => entry.name === "memory");
-  assert.equal(descriptor.name, declared.name);
-  assert.deepEqual(descriptor.schema, declared.schema);
-  assert.deepEqual(descriptor.planSafeActions, declared.planSafeActions);
-  assert.equal(
-    descriptor.description,
-    prompts.MEMORY_GUIDANCE,
-    "the registered description is the shipped guidance, not the install-time summary",
-  );
-  assert.match(descriptor.description, /Recall before you act/, "the guidance says when to recall");
+  assert.equal(tools.has("memory"), false);
   assert.ok(manifest.permissions.includes("agent.tool.register"));
-  assert.ok(manifest.permissions.includes("agent.prompt.inject"), "the skill catalog needs its grant");
   assert.ok(
     manifest.permissions.includes("agent.extension"),
     "the resident policy is an agent extension, not a skill catalog line",
   );
   assert.deepEqual(manifest.contributes.agentExtensions, ["agent/memory-policy.mjs"]);
-  assert.deepEqual(manifest.contributes.skills, ["skills/memory.md"]);
-  const ctx = { sessionId: "session-1", mode: "agent" };
+  const ctx = { sessionId: "session-1", mode: "agent", signal: new AbortController().signal };
   const initial = await plugin.onPanelInvoke("memory.state");
   assert.equal(initial.ok, true);
   assert.equal(initial.toolAvailable, true);
@@ -78,8 +69,14 @@ test("panel management and the declared agent tool share durable memory through 
   let state = await plugin.onPanelInvoke("memory.save", { context: initial.context, scope: "project", content: "Use pnpm." });
   assert.equal(state.toolAvailable, true);
   assert.equal(state.entries[0].content, "Use pnpm.");
-  await assert.rejects(execute({ action: "recall" }, ctx), { code: "MEMORY_DISABLED" });
+  await plugin.onPanelInvoke("memory.settings", { partial: { enabled: true } });
+  assert.deepEqual(tools.get("memory").schema.properties.action.enum, ["recall"]);
+  await plugin.onPanelInvoke("memory.settings", { partial: { aiReadEnabled: false } });
+  assert.equal(tools.has("memory"), false);
+  await plugin.onPanelInvoke("memory.settings", { partial: { aiReadEnabled: true } });
   state = await plugin.onPanelInvoke("memory.settings", { partial: { enabled: true, aiWriteEnabled: true } });
+  const { execute, planSafeActions } = tools.get("memory");
+  assert.deepEqual(planSafeActions, ["recall"]);
   assert.equal(state.toolAvailable, true);
   assert.equal((await execute({ action: "recall", query: "pnpm" }, ctx)).memories[0].content, "Use pnpm.");
   // The agent extension runs in the sidecar and cannot see these settings, so the
@@ -117,7 +114,7 @@ test("panel management and the declared agent tool share durable memory through 
     const written = await plugin.onPanelInvoke("memory.save", {
       context: filled.context,
       scope: "user",
-      content: String(index).repeat(500),
+      content: `Use pnpm for project ${index}.`.padEnd(500, "!"),
     });
     assert.equal(written.ok, true);
   }
@@ -131,16 +128,20 @@ test("panel management and the declared agent tool share durable memory through 
   assert.equal((await plugin.onPanelInvoke("memory.save", {
     context: filled.context,
     scope: "user",
-    content: "8".repeat(483),
+    content: "Use pnpm for project 8.".padEnd(483, "!"),
   })).ok, true);
-  const compacted = await plugin.onPanelInvoke("memory.save", {
+  const writeAfterThreshold = () => plugin.onPanelInvoke("memory.save", {
     context: filled.context,
     scope: "user",
     content: "After compaction.",
   });
+  const original = await readFile(join(directory, "memory.v1.json"));
+  assert.equal((await writeAfterThreshold()).code, "MEMORY_COMPACTION_INVALID");
+  assert.deepEqual(await readFile(join(directory, "memory.v1.json")), original);
+  const compacted = await writeAfterThreshold();
   assert.equal(compacted.compressed, true, "the panel is told the level was compacted");
-  assert.equal(completions, 1, "one compression, one completion");
-  assert.deepEqual(askModels, ["acme/second"], "the pinned compaction model is the one asked");
+  assert.equal(completions, 2, "one completion per attempted compression");
+  assert.deepEqual(askModels, ["acme/second", "acme/second"], "both attempts use the pinned model");
   const activeUser = compacted.entries.filter((entry) => entry.scope === "user" && entry.validUntil === null);
   assert.equal(activeUser.length, 2, "the compacted entry and the new one");
   assert.equal(activeUser.some((entry) => entry.content === "After compaction."), true);
@@ -175,5 +176,5 @@ test("panel management and the declared agent tool share durable memory through 
   const manual = await plugin.onPanelInvoke("memory.save", { context: withoutGrant.context, scope: "user", content: "Manual management without tool access" });
   assert.equal(manual.ok, true);
   assert.equal(manual.toolAvailable, false);
-  assert.equal((await plugin.onPanelInvoke("enhancements.panelState")).apiVersion, 5);
+  assert.equal((await plugin.onPanelInvoke("enhancements.panelState")).apiVersion, 6);
 });

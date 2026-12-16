@@ -7,7 +7,7 @@ import { Badge, Card, Disclosure, Field, Notice, Row, Switch } from "./component
 import { MemoryPanel } from "./MemoryPanel.jsx";
 
 const bridge = window.pluginBridge;
-const EXPECTED_API = 5;
+const EXPECTED_API = 6;
 /** Long enough that one sentence is one write, short enough to never be lost. */
 const PROMPT_SAVE_DELAY_MS = 600;
 const PROMPT_KEYS = ["predictionPrompt", "enhancementPrompt", "titlePrompt"];
@@ -568,6 +568,22 @@ function App() {
               )}
             </Card>
 
+            {on(current) && current.id === "suggestion" && state.suggestionSupported && (
+              <Card title={copy.suggestionOptions} caption={state.sessionSuggestions ? copy.suggestionRetention : copy.suggestionLegacy}>
+                <Row title={copy.suggestionCount} control={
+                  <select aria-label={copy.suggestionCount} className="oe-select" value={settings.suggestionCount}
+                    disabled={busy || !state.candidateSuggestions}
+                    onChange={(event) => void save({ suggestionCount: Number(event.target.value) })}>
+                    {[1, 2, 3].map((value) => <option key={value} value={value}>{value}</option>)}
+                  </select>
+                } />
+                {["suggestionControls", "suggestionRegenerate"].map((key) => (
+                  <Row key={key} title={copy[key]} control={
+                    <Switch checked={settings[key]} label={copy[key]} disabled={busy || !state.sessionSuggestions} onChange={toggle(key)} />
+                  } />
+                ))}
+              </Card>
+            )}
             {on(current) && current.id === "suggestion" && state.suggestionSupported === false ? (
               <Notice tone="warn">{copy.suggestionUnsupported}</Notice>
             ) : null}
