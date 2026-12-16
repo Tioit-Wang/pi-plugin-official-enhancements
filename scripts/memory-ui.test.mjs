@@ -200,6 +200,25 @@ const run = async () => {
   assert(calls.filter((call) => call.channel === "memory.state").length === before, "Old plugin processes receive no memory calls");
   assert(!container.querySelector(".oe-toolbar") && text().includes("重新加载"), "A stale process shows no controls at all");
   await act(async () => app.unmount());
+  const settings = { predictionsEnabled: true, suggestionCount: 1, suggestionControls: false, suggestionRegenerate: false };
+  window.pluginBridge = {
+    invoke: async (channel, payload) => {
+      if (channel === "app.getAppearance") return { locale: "zh-CN", base: "dark" };
+      if (channel === "enhancements.saveSettings") Object.assign(settings, payload);
+      return { apiVersion: 6, settings: clone(settings), suggestionSupported: true, candidateSuggestions: true, sessionSuggestions: true };
+    },
+  };
+  await act(async () => { await import("./src/view/App.jsx"); });
+  await click("下一条消息建议");
+  const count = aria("每次生成的备选条数");
+  assert(count.value === "1" && count.options.length === 3, "Three choices default to one");
+  await act(async () => { count.value = "3"; count.dispatchEvent(new Event("change", { bubbles: true })); });
+  const slotToggle = () => aria("在输入框左下角显示切换和采纳按钮");
+  await clickOn(slotToggle(), "slot toggle");
+  assert(settings.suggestionCount === 3 && settings.suggestionControls && !settings.suggestionRegenerate, "Slot works without regeneration");
+  await clickOn(aria("显示重新生成按钮"), "regenerate toggle");
+  await clickOn(slotToggle(), "slot toggle");
+  assert(!settings.suggestionControls && settings.suggestionRegenerate, "Regeneration works without the group");
   window.memoryTestResult = { ok: true };
 };
 run().catch((error) => { window.memoryTestResult = { ok: false, message: error.stack || String(error) }; });

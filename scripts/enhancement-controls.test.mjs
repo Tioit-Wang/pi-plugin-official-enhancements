@@ -5,7 +5,7 @@ import test from "node:test";
 const require = createRequire(import.meta.url);
 const deferred = () => Promise.withResolvers();
 
-async function host(t, stored = {}) {
+async function host(t, stored = {}, capabilities = {}) {
   // A static specifier: the cache entry is dropped by its resolved path, then the
   // same literal require re-executes the module. A computed `require(entry)` would
   // be a dynamic module load for anyone auditing what this package can do.
@@ -13,13 +13,14 @@ async function host(t, stored = {}) {
   delete require.cache[entry];
   const plugin = require("../main.js");
   const requests = [], writes = [], events = [], titles = [];
-  let turnEnded;
+  const listeners = new Map();
+  const offers = [];
   const api = {
     plugin: {
       getSettings: async () => ({ ...stored }),
       setSettings: async (patch) => { writes.push(patch); Object.assign(stored, patch); },
     },
-    app: { getAppearance: async () => ({ locale: "zh-CN" }) },
+    app: { getAppearance: async () => ({ locale: "zh-CN" }), getCapabilities: async () => capabilities },
     agent: {
       registerTool: async () => {},
       complete: async (request) => { requests.push(request); return { text: "Example" }; },
@@ -33,10 +34,12 @@ async function host(t, stored = {}) {
       setAutoTitle: async (value) => { titles.push(value); return { updated: true }; },
     },
     composer: {
+      getSuggestionTarget: async (input) => input.replaceRequestId || input.turnId,
+      suggestCandidates: async (input) => { offers.push(input); return { shown: true }; },
       suggest: async () => { events.push("show"); return { shown: true }; },
       clearSuggestion: async () => { events.push("clear"); },
     },
-    events: { on: (_, handler) => { turnEnded = handler; }, off: () => { turnEnded = null; } },
+    events: { on: (name, handler) => listeners.set(name, handler), off: (name) => listeners.delete(name) },
   };
   globalThis.pi = api;
   await plugin.onLoad();
@@ -45,9 +48,60 @@ async function host(t, stored = {}) {
     api, plugin, stored, requests, writes, events, titles,
     save: (partial) => plugin.onPanelInvoke("enhancements.saveSettings", partial),
     state: () => plugin.onPanelInvoke("enhancements.panelState"),
-    turn: (id, reason = "completed") => turnEnded({ reason, sessionId: "s1", turnId: id }),
+    offers,
+    regenerate: () => listeners.get("composer:suggestionRegenerate")({ sessionId: "s1", turnId: "turn", requestId: "refresh" }),
+    turn: (id, reason = "completed") => listeners.get("session:turnEnded")({ reason, sessionId: "s1", turnId: id }),
   };
 }
+
+test("an in-flight suggestion never looks up the newly selected session's model", async (t) => {
+  const fixture = await host(t, { titlesEnabled: false }, { composerSessionSuggestions: true });
+  fixture.api.models.list = async () => [{ key: "test/fallback" }, { key: "other/private" }];
+  fixture.api.session.getActive = async () => ({ sessionId: "s1" });
+  fixture.api.session.listMessages = async () => {
+    fixture.api.session.getActive = async () => ({ sessionId: "s2", modelKey: "other/private" });
+    return { items: [{ role: "user", content: "First session" }] };
+  };
+  await fixture.turn("turn");
+  assert.equal(fixture.requests[0]?.modelKey, "test/fallback");
+});
+
+test("a batch costs one request, refreshes coalesce, and malformed replies keep the last group", async (t) => {
+  const fixture = await host(t, { titlesEnabled: false }, { composerSuggestionCandidates: true, composerSessionSuggestions: true });
+  assert.equal((await fixture.state()).settings.suggestionCount, 1);
+  await fixture.save({ suggestionCount: 5, suggestionControls: true, suggestionRegenerate: true });
+  const held = deferred();
+  fixture.api.agent.complete = async (request) => {
+    fixture.requests.push(request);
+    return fixture.requests.length === 1 ? { text: '["one", "one", "two", "three"]' } : held.promise;
+  };
+  await fixture.turn("turn");
+  await fixture.turn("turn");
+  assert.equal(fixture.requests.length, 1);
+  assert.match(fixture.requests[0].system, /up to 3 distinct/);
+  assert.deepEqual(fixture.offers, [{ target: "turn", candidates: ["one", "two", "three"], controls: { navigate: true, regenerate: true } }]);
+  const refresh = fixture.regenerate();
+  await fixture.regenerate();
+  held.resolve({ text: "[invalid" });
+  await refresh;
+  assert.equal(fixture.requests.length, 2);
+  assert.equal(fixture.offers.length, 1);
+  fixture.api.agent.complete = async () => ({ text: '["updated"]' });
+  await fixture.regenerate();
+  assert.deepEqual(fixture.offers.at(-1).candidates, ["updated"]);
+  assert.equal(fixture.offers.at(-1).target, "refresh");
+});
+
+test("an older host gets a single legacy line or a group without retention options", async (t) => {
+  const legacy = await host(t, { suggestionCount: 3, titlesEnabled: false, suggestionControls: true });
+  await legacy.turn("single");
+  assert.deepEqual(legacy.events, ["show"]);
+  assert.equal(legacy.offers.length, 0);
+  const grouped = await host(t, { suggestionCount: 2, titlesEnabled: false, suggestionControls: true }, { composerSuggestionCandidates: true });
+  grouped.api.agent.complete = async () => ({ text: '["first", "second"]' });
+  await grouped.turn("pair");
+  assert.deepEqual(grouped.offers, [{ target: "pair", candidates: ["first", "second"] }]);
+});
 
 test("overlapping saves persist only their own fields and a rejected write does not poison the queue", { timeout: 5000 }, async (t) => {
   const h = await host(t, { unrelated: true });
@@ -132,5 +186,6 @@ test("path-only title input includes the real length budget, not file contents",
   assert.equal(h.requests.length, 1);
   assert.match(h.requests[0].system, /short file or folder name.*do not invent a task/);
   assert.equal(h.requests[0].messages[0].content, "Title character budget: 21\n\nUser prompt:\n@src/view/App.jsx\n\nAssistant response (if available):\nWhat would you like to do with it?");
-  assert.match((await h.state()).promptDefaults.enhancementPrompt, /return it unchanged/);
+  const prompt = (await h.state()).promptDefaults.enhancementPrompt;
+  for (const rule of ["return it unchanged", "Never answer", "negations", "analyze only", "consistent numbering", "same language"]) assert.ok(prompt.includes(rule));
 });
