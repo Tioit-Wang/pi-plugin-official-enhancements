@@ -300,6 +300,34 @@ test("the policy reaches the system prompt only while memory is on", async (t) =
     entries: [{ id: "a", scope: "user", owner: "local-user", title: "", content: "SENTINEL-FACT", revision: 1, source: "manual", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", validUntil: null, supersededBy: null }],
   }), "utf8");
   assert.equal(handler({ systemPrompt: base }).systemPrompt.includes("SENTINEL-FACT"), false);
+  assert.match(result.systemPrompt, /Recall once at session start/);
+  await publish({ sessionInstructions: true, accessKey: "opaque", aiReadEnabled: true, aiWriteEnabled: true, projectEnabled: true });
+  handlers.clear();
+  memoryPolicyExtension({ on: (name, callback) => handlers.set(name, callback) });
+  assert.deepEqual([...handlers.keys()], ["session_instructions"]);
+  const guidance = (mode) => handlers.get("session_instructions")({ mode }).text;
+  assert.match(guidance("agent"), /## Save/);
+  assert.match(guidance("ptc"), /ToolSearch.*codemode.*tools\./);
+  for (const mode of ["agent", "ptc", "plan", "goal"]) {
+    assert.doesNotMatch(guidance(mode), /SENTINEL-FACT|opaque|Recall once/);
+    assert.ok(Buffer.byteLength(guidance(mode)) < 800);
+    if (mode === "plan" || mode === "goal") assert.doesNotMatch(guidance(mode), /## Save/);
+  }
+  const registration = (tools) => {
+    let options;
+    memoryPolicyExtension({ getAllTools: tools, on: (_event, _handler, value) => { options = value; } });
+    return options.revision;
+  };
+  const original = registration();
+  assert.doesNotMatch(original, /opaque|SENTINEL-FACT/);
+  await writeFile(join(state, "memory.v1.json"), "{}", "utf8");
+  assert.equal(registration(), original);
+  assert.notEqual(registration(() => []), original);
+  const flags = { sessionInstructions: true, accessKey: "opaque", aiReadEnabled: true, aiWriteEnabled: true, projectEnabled: true };
+  for (const key of ["enabled", "aiReadEnabled", "aiWriteEnabled", "userEnabled", "projectEnabled", "accessKey"]) {
+    await publish({ ...flags, [key]: false });
+    assert.notEqual(registration(), original, key);
+  }
 });
 
 test("a document near its row ceiling drops old history instead of going read-only", () => {
