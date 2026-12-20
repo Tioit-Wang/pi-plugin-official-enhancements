@@ -313,6 +313,21 @@ test("the policy reaches the system prompt only while memory is on", async (t) =
     assert.ok(Buffer.byteLength(guidance(mode)) < 800);
     if (mode === "plan" || mode === "goal") assert.doesNotMatch(guidance(mode), /## Save/);
   }
+  const registration = (tools) => {
+    let options;
+    memoryPolicyExtension({ getAllTools: tools, on: (_event, _handler, value) => { options = value; } });
+    return options.revision;
+  };
+  const original = registration();
+  assert.doesNotMatch(original, /opaque|SENTINEL-FACT/);
+  await writeFile(join(state, "memory.v1.json"), "{}", "utf8");
+  assert.equal(registration(), original);
+  assert.notEqual(registration(() => []), original);
+  const flags = { sessionInstructions: true, accessKey: "opaque", aiReadEnabled: true, aiWriteEnabled: true, projectEnabled: true };
+  for (const key of ["enabled", "aiReadEnabled", "aiWriteEnabled", "userEnabled", "projectEnabled", "accessKey"]) {
+    await publish({ ...flags, [key]: false });
+    assert.notEqual(registration(), original, key);
+  }
 });
 
 test("a document near its row ceiling drops old history instead of going read-only", () => {
