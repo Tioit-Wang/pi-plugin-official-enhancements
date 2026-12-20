@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- With AI recall enabled, send one bounded user/project overview per context
+  window on compatible hosts. Reuse it after writes and restarts; use recall
+  for current details. Background tools now follow their own session.
 - Fix host-bound memory writes, deletions and compaction. Register only enabled
   actions and scopes, remove the always-on skill, and keep disabled levels local.
   Check source coverage and key facts before retiring a level's previous rows.

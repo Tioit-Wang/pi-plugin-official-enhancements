@@ -78,6 +78,73 @@ function contents(answer) {
   return answer.memories.map((entry) => entry.content);
 }
 
+test("background sessions use their own folder for snapshots, saves and recall", async (t) => {
+  const fixtureState = await fixture(t);
+  const { service, api } = fixtureState;
+  await service.updateSettings({ enabled: true, aiWriteEnabled: true });
+  const original = fixtureState.toolContext;
+  fixtureState.select("s-two", "/projects/two");
+  api.session.get = async ({ sessionId }) => ({ sessionId, projectPath: sessionId === "s-one" ? "/projects/one" : "/projects/two" });
+  await fixtureState.add("project", "Other repository");
+  await service.execute({ action: "save", scope: "project", title: "Build", content: "Use pnpm" }, original);
+  assert.deepEqual(contents(await service.execute({ action: "recall" }, original)), ["Use pnpm"]);
+  assert.deepEqual(contents(await fixtureState.recall()), ["Other repository"]);
+  const text = await service.overview(original);
+  assert.match(text, /Use pnpm/);
+  assert.doesNotMatch(text, /Other repository|\/projects\/|local-user/);
+  await service.updateSettings({ aiReadEnabled: false });
+  assert.equal(await service.overview(original), undefined);
+  api.session.get = async () => ({ sessionId: "s-two", projectPath: "/projects/two" });
+  await rejectsCode(service.execute({ action: "save", scope: "project", content: "Wrong" }, original), "MEMORY_SESSION_CHANGED");
+});
+
+test("a pending overview cannot escape a project move, read revocation or cancellation", async (t) => {
+  const { service, api, toolContext, add } = await fixture(t);
+  await service.updateSettings({ enabled: true });
+  await add("project", "Private build convention");
+  let calls = 0;
+  api.session.get = async ({ sessionId }) => ({ sessionId, projectPath: ++calls === 1 ? "/projects/one" : "/projects/two" });
+  await rejectsCode(service.overview(toolContext), "MEMORY_CONTEXT_CHANGED");
+  const started = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  api.session.get = async ({ sessionId }) => {
+    started.resolve();
+    await pending.promise;
+    return { sessionId, projectPath: "/projects/one" };
+  };
+  const read = service.overview(toolContext);
+  await started.promise;
+  await service.updateSettings({ aiReadEnabled: false });
+  pending.resolve();
+  assert.equal(await read, undefined);
+  await service.updateSettings({ aiReadEnabled: true });
+  const controller = new AbortController();
+  api.session.get = async ({ sessionId }) => {
+    controller.abort();
+    return { sessionId, projectPath: "/projects/one" };
+  };
+  await rejectsCode(service.overview({ ...toolContext, signal: controller.signal }), "MEMORY_CANCELLED");
+});
+
+test("overview and bounded all-scope recall reserve space for both levels", async (t) => {
+  const state = await fixture(t);
+  await state.service.updateSettings({ enabled: true });
+  for (let index = 0; index < 12; index++) await state.add("user", `Preference ${index}`);
+  await state.add("project", "Use pnpm");
+  assert.ok(contents(await state.recall({ limit: 2 })).includes("Use pnpm"));
+  const { context } = await state.service.state();
+  await state.service.save({ context, scope: "project", title: "Deployment", content: "部署".repeat(800) });
+  const text = await state.service.overview(state.toolContext);
+  assert.match(text, /Preference/);
+  assert.match(text, /Use pnpm/);
+  assert.match(text, /Deployment/);
+  assert.doesNotMatch(text, /部署/);
+  assert.ok(Buffer.byteLength(text) <= 3072);
+  assert.equal(await state.service.overview(state.toolContext), text);
+  await state.service.updateSettings({ projectEnabled: false });
+  assert.doesNotMatch(await state.service.overview(state.toolContext), /pnpm|Deployment/);
+});
+
 test("manual management, AI recall/write, isolation, disablement and restart form one user path", async (t) => {
   const f = await fixture(t);
   const initial = await f.service.state();

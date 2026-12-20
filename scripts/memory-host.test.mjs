@@ -9,6 +9,70 @@ import test from "node:test";
 const require = createRequire(import.meta.url);
 const manifest = require("../manifest.json");
 
+test("automatic context is isolated by invoking session and rotates only on access changes", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "pi-memory-context-"));
+  const previousPi = globalThis.pi;
+  const keys = [];
+  let tool;
+  let denied = false;
+  globalThis.pi = {
+    plugin: { getDataPath: async () => directory, getSettings: async () => ({}) },
+    session: {
+      get: async ({ sessionId }) => ({ sessionId, projectPath: `/${sessionId}` }),
+      getActive: async () => ({ sessionId: "selected", projectPath: "/selected" }),
+    },
+    workspace: { get: async () => null },
+    agent: {
+      registerTool: async (descriptor) => { tool = descriptor; },
+      unregisterTool: async () => { tool = null; },
+      setSessionContext: async (key) => {
+        if (denied) throw Object.assign(new Error("Denied"), { code: "PERMISSION_DENIED" });
+        keys.push(key);
+      },
+    },
+  };
+  delete require.cache[require.resolve("../main.js")];
+  const plugin = require("../main.js");
+  t.after(async () => {
+    await plugin.onUnload();
+    globalThis.pi = previousPi;
+    delete require.cache[require.resolve("../main.js")];
+    await rm(directory, { recursive: true, force: true });
+  });
+  const settings = async (partial) => assert.equal((await plugin.onPanelInvoke("memory.settings", { partial })).ok, true);
+  const policy = async () => JSON.parse(await readFile(join(directory, "memory-policy.json"), "utf8"));
+  const ctx = { sessionId: "background", mode: "agent", signal: new AbortController().signal };
+  const read = (sessionId = ctx.sessionId) => plugin.onSessionContext({ sessionId }, ctx);
+  await plugin.onLoad();
+  assert.equal(keys.at(-1), null);
+  assert.equal(await read(), undefined);
+  await settings({ enabled: true, aiWriteEnabled: true });
+  const firstKey = keys.at(-1);
+  assert.ok(firstKey);
+  assert.deepEqual(await read(), { text: "" });
+  await tool.execute({ action: "save", scope: "user", content: "Prefer pnpm" }, ctx);
+  await tool.execute({ action: "save", scope: "project", content: "Private background fact" }, ctx);
+  assert.match((await read()).text, /Prefer pnpm[\s\S]*Private background fact/);
+  assert.doesNotMatch((await read("selected")).text, /Private background fact/);
+  await settings({ aiWriteEnabled: false });
+  assert.equal(keys.at(-1), firstKey);
+  await plugin.onUnload();
+  await plugin.onLoad();
+  assert.equal(keys.at(-1), firstKey);
+  await settings({ projectEnabled: false });
+  assert.notEqual(keys.at(-1), firstKey);
+  assert.doesNotMatch((await read()).text, /Private background fact/);
+  await settings({ aiReadEnabled: false });
+  assert.equal(keys.at(-1), null);
+  assert.equal(await read(), undefined);
+  await settings({ aiReadEnabled: true, projectEnabled: true });
+  assert.notEqual(keys.at(-1), firstKey);
+  denied = true;
+  await settings({ aiWriteEnabled: true });
+  assert.equal((await policy()).accessKey, undefined);
+  assert.ok((await tool.execute({ action: "recall" }, ctx)).memories.length);
+});
+
 test("panel management and the declared agent tool share durable memory through plugin lifecycle", { timeout: 60_000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "pi-memory-host-"));
   const previousPi = globalThis.pi;
